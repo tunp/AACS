@@ -43,6 +43,7 @@ enum MediaMessageType {
   StartIndication = 0x8001,
   SetupResponse = 0x8003,
   MediaAckIndication = 0x8004,
+  VideoFocusRequest = 0x8007,
   VideoFocusIndication = 0x8008,
 };
 

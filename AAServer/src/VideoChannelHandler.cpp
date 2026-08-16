@@ -160,6 +160,17 @@ void VideoChannelHandler::sendStartIndication() {
                  plainMsg);
 }
 
+void VideoChannelHandler::sendVideoFocusIndication() {
+  std::vector<uint8_t> plainMsg;
+  pushBackInt16(plainMsg, MediaMessageType::VideoFocusIndication);
+  plainMsg.push_back(0x08);
+  plainMsg.push_back(0x01);
+  plainMsg.push_back(0x10);
+  plainMsg.push_back(0x00);
+  sendToHeadunit(channelId, FrameType::Bulk | EncryptionType::Encrypted,
+                 plainMsg);
+}
+
 bool VideoChannelHandler::handleMessageFromHeadunit(const Message &message) {
   if (!channelOpened) {
     ChannelHandler::sendToClient(-1, message.channel,
@@ -180,6 +191,9 @@ bool VideoChannelHandler::handleMessageFromHeadunit(const Message &message) {
       messageHandled = true;
     } else if (messageType == MediaMessageType::VideoFocusIndication) {
       sendStartIndication();
+      messageHandled = true;
+    } else if (messageType == MediaMessageType::VideoFocusRequest) {
+      sendVideoFocusIndication();
       messageHandled = true;
     } else if (messageType == MediaMessageType::MediaAckIndication) {
       messageHandled = true;

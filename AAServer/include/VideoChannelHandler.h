@@ -14,6 +14,7 @@ class VideoChannelHandler : public ChannelHandler {
   void sendSetupRequest();
   void expectSetupResponse();
   void sendStartIndication();
+  void sendVideoFocusIndication();
 
   GstElement *pipeline;
 
