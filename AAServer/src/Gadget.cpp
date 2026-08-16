@@ -10,6 +10,11 @@
 using namespace std;
 
 Gadget::Gadget(const Library &lib, int vid, int pid, const string &name) {
+  usbg_gadget *existing = usbg_get_gadget(lib.getState(), name.c_str());
+  if (existing) {
+    usbg_disable_gadget(existing);
+    checkUsbgError(usbg_rm_gadget(existing, USBG_RM_RECURSE));
+  }
   checkUsbgError(usbg_create_gadget_vid_pid(lib.getState(), name.c_str(), vid,
                                             pid, &gadget));
 }
