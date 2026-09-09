@@ -25,6 +25,8 @@ int getSocketFd(string socketName) {
   struct sockaddr_un addr;
   memset(&addr, 0, sizeof(addr));
   addr.sun_family = AF_UNIX;
+  if (socketName.size() >= sizeof(addr.sun_path))
+    throw runtime_error("socket path too long");
   strcpy(addr.sun_path, socketName.c_str());
   if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == -1)
     throw runtime_error("connect failed");
@@ -154,8 +156,6 @@ int main(int argc, char **argv) {
     exit(1);
   }
 
-  auto sockFd = getSocketFd(argv[1]);
-
   uint32_t headWidth = 0, headHeight = 0;
   uint32_t dispWidth = 0, dispHeight = 0;
   for (int i = 2; i < argc; i++) {
@@ -173,107 +173,120 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (headWidth == 0 || headHeight == 0) {
-    tie(headWidth, headHeight) = getScreenConfig(sockFd);
-  }
-
-  if (dispWidth == 0 || dispHeight == 0) {
-    dispWidth = headWidth;
-    dispHeight = headHeight;
-  }
-
-  bool scaling = (dispWidth != headWidth || dispHeight != headHeight);
-  uint32_t uinputW = dispWidth;
-  uint32_t uinputH = dispHeight;
-  if (scaling)
-    cout << "scaling: " << headWidth << "x" << headHeight << " -> "
-         << uinputW << "x" << uinputH << endl;
-
-  openInputChannel(sockFd);
-
-  int ufd = setupUinput(uinputW, uinputH);
-
-  int nextSlot = 0;
-  const int maxSlots = 10;
-  set<int32_t> activeSlots;
-  map<int32_t, int> pidToSlot;
   const auto maxBufSize = 2048;
-  uint8_t buffer[maxBufSize];
+  const int maxSlots = 10;
 
   while (true) {
-    auto realSize = read(sockFd, buffer, maxBufSize);
-    if (realSize <= 0)
-      throw runtime_error("socket read failed");
-
-    tag::aas::InputEvent ie;
-    ie.ParseFromArray(buffer + 4, realSize - 4);
-
-    if (!ie.has_touch_event())
-      continue;
-
-    auto &te = ie.touch_event();
-    auto action = te.touch_action();
-
-    for (auto &tl : te.touch_location()) {
-      int32_t pid = tl.pid();
-      int32_t x = tl.x();
-      int32_t y = tl.y();
-      if (scaling) {
-        x = (int32_t)((int64_t)x * uinputW / headWidth);
-        y = (int32_t)((int64_t)y * uinputH / headHeight);
-      }
-      cout << "touch action=" << (int)action << " x=" << tl.x()
-           << " y=" << tl.y() << " -> " << x << "," << y
-           << " pid=" << pid << endl;
-      switch (action) {
-      case tag::aas::Press:
-      case tag::aas::Down: {
-        if (pidToSlot.find(pid) == pidToSlot.end()) {
-          int slot = nextSlot;
-          nextSlot = (nextSlot + 1) % maxSlots;
-          pidToSlot[pid] = slot;
-        }
-        int slot = pidToSlot[pid];
-        emit(ufd, EV_ABS, ABS_MT_SLOT, slot);
-        emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, pid);
-        emit(ufd, EV_ABS, ABS_MT_POSITION_X, x);
-        emit(ufd, EV_ABS, ABS_MT_POSITION_Y, y);
-        emit(ufd, EV_ABS, ABS_MT_TOUCH_MAJOR, 10);
-        if (activeSlots.empty())
-          emit(ufd, EV_KEY, BTN_TOUCH, 1);
-        activeSlots.insert(pid);
+    int sockFd;
+    while (true) {
+      try {
+        sockFd = getSocketFd(argv[1]);
         break;
-      }
-      case tag::aas::Drag: {
-        if (pidToSlot.find(pid) == pidToSlot.end())
-          break;
-        int slot = pidToSlot[pid];
-        emit(ufd, EV_ABS, ABS_MT_SLOT, slot);
-        emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, pid);
-        emit(ufd, EV_ABS, ABS_MT_POSITION_X, x);
-        emit(ufd, EV_ABS, ABS_MT_POSITION_Y, y);
-        break;
-      }
-      case tag::aas::Release:
-      case tag::aas::Up: {
-        if (pidToSlot.find(pid) == pidToSlot.end())
-          break;
-        int slot = pidToSlot[pid];
-        emit(ufd, EV_ABS, ABS_MT_SLOT, slot);
-        emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, -1);
-        pidToSlot.erase(pid);
-        activeSlots.erase(pid);
-        if (activeSlots.empty())
-          emit(ufd, EV_KEY, BTN_TOUCH, 0);
-        break;
-      }
+      } catch (const runtime_error &e) {
+        cerr << "GetEvents: " << e.what() << ", retrying in 1s" << endl;
+        sleep(1);
       }
     }
-    emit(ufd, EV_SYN, SYN_REPORT, 0);
-  }
 
-  ioctl(ufd, UI_DEV_DESTROY);
-  close(ufd);
-  close(sockFd);
-  return 0;
+    int ufd = -1;
+    try {
+      uint32_t hw = headWidth, hh = headHeight;
+      if (hw == 0 || hh == 0)
+        tie(hw, hh) = getScreenConfig(sockFd);
+      uint32_t dw = dispWidth ? dispWidth : hw;
+      uint32_t dh = dispHeight ? dispHeight : hh;
+      bool scaling = (dw != hw || dh != hh);
+      if (scaling)
+        cout << "scaling: " << hw << "x" << hh << " -> " << dw << "x" << dh
+             << endl;
+
+      openInputChannel(sockFd);
+      ufd = setupUinput(dw, dh);
+
+      int nextSlot = 0;
+      set<int32_t> activeSlots;
+      map<int32_t, int> pidToSlot;
+      uint8_t buffer[maxBufSize];
+
+      while (true) {
+        auto realSize = read(sockFd, buffer, maxBufSize);
+        if (realSize <= 0)
+          throw runtime_error("socket read failed");
+        if (realSize < 4)
+          throw runtime_error("short frame from socket");
+
+        tag::aas::InputEvent ie;
+        ie.ParseFromArray(buffer + 4, realSize - 4);
+
+        if (!ie.has_touch_event())
+          continue;
+
+        auto &te = ie.touch_event();
+        auto action = te.touch_action();
+
+        for (auto &tl : te.touch_location()) {
+          int32_t pid = tl.pid();
+          int32_t x = tl.x();
+          int32_t y = tl.y();
+          if (scaling) {
+            x = (int32_t)((int64_t)x * dw / hw);
+            y = (int32_t)((int64_t)y * dh / hh);
+          }
+          cout << "touch action=" << (int)action << " x=" << tl.x()
+               << " y=" << tl.y() << " -> " << x << "," << y << " pid=" << pid
+               << endl;
+          switch (action) {
+          case tag::aas::Press:
+          case tag::aas::Down: {
+            if (pidToSlot.find(pid) == pidToSlot.end()) {
+              int slot = nextSlot;
+              nextSlot = (nextSlot + 1) % maxSlots;
+              pidToSlot[pid] = slot;
+            }
+            int slot = pidToSlot[pid];
+            emit(ufd, EV_ABS, ABS_MT_SLOT, slot);
+            emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, pid);
+            emit(ufd, EV_ABS, ABS_MT_POSITION_X, x);
+            emit(ufd, EV_ABS, ABS_MT_POSITION_Y, y);
+            emit(ufd, EV_ABS, ABS_MT_TOUCH_MAJOR, 10);
+            if (activeSlots.empty())
+              emit(ufd, EV_KEY, BTN_TOUCH, 1);
+            activeSlots.insert(pid);
+            break;
+          }
+          case tag::aas::Drag: {
+            if (pidToSlot.find(pid) == pidToSlot.end())
+              break;
+            int slot = pidToSlot[pid];
+            emit(ufd, EV_ABS, ABS_MT_SLOT, slot);
+            emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, pid);
+            emit(ufd, EV_ABS, ABS_MT_POSITION_X, x);
+            emit(ufd, EV_ABS, ABS_MT_POSITION_Y, y);
+            break;
+          }
+          case tag::aas::Release:
+          case tag::aas::Up: {
+            if (pidToSlot.find(pid) == pidToSlot.end())
+              break;
+            int slot = pidToSlot[pid];
+            emit(ufd, EV_ABS, ABS_MT_SLOT, slot);
+            emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+            pidToSlot.erase(pid);
+            activeSlots.erase(pid);
+            if (activeSlots.empty())
+              emit(ufd, EV_KEY, BTN_TOUCH, 0);
+            break;
+          }
+          }
+        }
+        emit(ufd, EV_SYN, SYN_REPORT, 0);
+      }
+    } catch (const exception &e) {
+      cerr << "GetEvents: " << e.what() << ", reconnecting" << endl;
+      close(sockFd);
+      if (ufd >= 0)
+        close(ufd);
+      sleep(1);
+    }
+  }
 }
