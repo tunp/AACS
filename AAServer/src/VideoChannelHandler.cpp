@@ -62,16 +62,18 @@ VideoChannelHandler::VideoChannelHandler(uint8_t channelId)
   pipeline = gst_pipeline_new("main-pipeline");
 
   auto app_sink = gst_element_factory_make("appsink", "app_sink");
-  g_object_set(app_sink, "emit-signals", TRUE, NULL);
+  g_object_set(app_sink, "emit-signals", TRUE, "sync", FALSE, NULL);
   g_signal_connect(app_sink, "new-sample", G_CALLBACK(new_sample), this);
 
 
   auto queue = gst_element_factory_make("queue", "queue");
+  g_object_set(queue, "max-size-buffers", 2, "leaky", 2, NULL);
   auto videoconvert = gst_element_factory_make("videoconvert", "videoconvert");
   auto videoscale = gst_element_factory_make("videoscale", "videoscale");
   auto videorate = gst_element_factory_make("videorate", "videorate");
   auto x264enc = gst_element_factory_make("x264enc", "x264enc");
-  g_object_set(x264enc, "speed-preset", 1, "key-int-max", 25, NULL);
+  g_object_set(x264enc, "speed-preset", 1, "key-int-max", 25, "tune", 0x04,
+               NULL);
   auto h264caps = gst_caps_new_simple(
       "video/x-h264", "stream-format", G_TYPE_STRING, "byte-stream", "profile",
       G_TYPE_STRING, "baseline", "width", G_TYPE_INT, 1920, "height",
