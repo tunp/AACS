@@ -725,7 +725,7 @@ void AaCommunicator::dataPump(ThreadDescriptor *t) {
 
   signal(SIGUSR1, [](int) {});
 
-  const vector<int> transientErrors = {EINTR, EAGAIN, ESHUTDOWN};
+  const vector<int> transientErrors = {EINTR, EAGAIN, ESHUTDOWN, ENOMEM};
 
   for (;;) {
     try {
