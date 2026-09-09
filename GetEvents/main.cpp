@@ -14,6 +14,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <set>
+#include <map>
 
 using namespace std;
 
@@ -58,51 +59,47 @@ int setupUinput(uint32_t width, uint32_t height) {
   if (fd < 0)
     throw runtime_error("open /dev/uinput failed (run as root)");
 
-  ioctl(fd, UI_SET_EVBIT, EV_ABS);
-  ioctl(fd, UI_SET_EVBIT, EV_KEY);
-  ioctl(fd, UI_SET_ABSBIT, ABS_MT_POSITION_X);
-  ioctl(fd, UI_SET_ABSBIT, ABS_MT_POSITION_Y);
-  ioctl(fd, UI_SET_ABSBIT, ABS_MT_TRACKING_ID);
-  ioctl(fd, UI_SET_ABSBIT, ABS_MT_TOUCH_MAJOR);
-  ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH);
+  if (ioctl(fd, UI_SET_EVBIT, EV_ABS) < 0)
+    throw runtime_error("UI_SET_EVBIT EV_ABS failed");
+  if (ioctl(fd, UI_SET_EVBIT, EV_KEY) < 0)
+    throw runtime_error("UI_SET_EVBIT EV_KEY failed");
+  if (ioctl(fd, UI_SET_ABSBIT, ABS_MT_SLOT) < 0 ||
+      ioctl(fd, UI_SET_ABSBIT, ABS_MT_POSITION_X) < 0 ||
+      ioctl(fd, UI_SET_ABSBIT, ABS_MT_POSITION_Y) < 0 ||
+      ioctl(fd, UI_SET_ABSBIT, ABS_MT_TRACKING_ID) < 0 ||
+      ioctl(fd, UI_SET_ABSBIT, ABS_MT_TOUCH_MAJOR) < 0)
+    throw runtime_error("UI_SET_ABSBIT failed");
+  if (ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH) < 0)
+    throw runtime_error("UI_SET_KEYBIT failed");
 
-  struct uinput_setup us;
-  memset(&us, 0, sizeof(us));
-  us.id.bustype = BUS_USB;
-  us.id.vendor = 0x18d1;
-  us.id.product = 0x2d00;
-  strcpy(us.name, "AAServer Virtual Touchscreen");
-  ioctl(fd, UI_DEV_SETUP, &us);
-  ioctl(fd, UI_DEV_CREATE);
+  struct uinput_user_dev uidev;
+  memset(&uidev, 0, sizeof(uidev));
+  strcpy(uidev.name, "AAServer Virtual Touchscreen");
+  uidev.id.bustype = BUS_USB;
+  uidev.id.vendor = 0x18d1;
+  uidev.id.product = 0x2d00;
+  uidev.absmin[ABS_MT_POSITION_X] = 0;
+  uidev.absmax[ABS_MT_POSITION_X] = width - 1;
+  uidev.absmin[ABS_MT_POSITION_Y] = 0;
+  uidev.absmax[ABS_MT_POSITION_Y] = height - 1;
+  uidev.absmin[ABS_MT_SLOT] = 0;
+  uidev.absmax[ABS_MT_SLOT] = 9;
+  uidev.absmin[ABS_MT_TRACKING_ID] = -1;
+  uidev.absmax[ABS_MT_TRACKING_ID] = 65535;
+  uidev.absmin[ABS_MT_TOUCH_MAJOR] = 0;
+  uidev.absmax[ABS_MT_TOUCH_MAJOR] = 255;
 
-  struct uinput_abs_setup abs_x;
-  memset(&abs_x, 0, sizeof(abs_x));
-  abs_x.code = ABS_MT_POSITION_X;
-  abs_x.absinfo.maximum = width - 1;
-  ioctl(fd, UI_ABS_SETUP, &abs_x);
-
-  struct uinput_abs_setup abs_y;
-  memset(&abs_y, 0, sizeof(abs_y));
-  abs_y.code = ABS_MT_POSITION_Y;
-  abs_y.absinfo.maximum = height - 1;
-  ioctl(fd, UI_ABS_SETUP, &abs_y);
-
-  struct uinput_abs_setup abs_tid;
-  memset(&abs_tid, 0, sizeof(abs_tid));
-  abs_tid.code = ABS_MT_TRACKING_ID;
-  abs_tid.absinfo.minimum = -1;
-  abs_tid.absinfo.maximum = 65535;
-  ioctl(fd, UI_ABS_SETUP, &abs_tid);
-
-  struct uinput_abs_setup abs_major;
-  memset(&abs_major, 0, sizeof(abs_major));
-  abs_major.code = ABS_MT_TOUCH_MAJOR;
-  abs_major.absinfo.maximum = 255;
-  ioctl(fd, UI_ABS_SETUP, &abs_major);
+  if (write(fd, &uidev, sizeof(uidev)) != sizeof(uidev))
+    throw runtime_error("write uinput_user_dev failed");
+  if (ioctl(fd, UI_DEV_CREATE) < 0)
+    throw runtime_error("UI_DEV_CREATE failed");
 
   cout << "uinput device created: " << width << "x" << height << endl;
   return fd;
 }
+
+constexpr uint32_t kFallbackWidth = 1920;
+constexpr uint32_t kFallbackHeight = 1080;
 
 tuple<uint32_t, uint32_t> getScreenConfig(int fd) {
   sendMessage(fd, (const uint8_t *)"\x02\x00\x00", 3);
@@ -113,8 +110,16 @@ tuple<uint32_t, uint32_t> getScreenConfig(int fd) {
   for (auto &ch : sdr.channels()) {
     if (ch.has_input_channel() && ch.input_channel().has_screen_config()) {
       auto &sc = ch.input_channel().screen_config();
-      cout << "screen_config: " << sc.width() << "x" << sc.height() << endl;
-      return make_tuple(sc.width(), sc.height());
+      uint32_t width = sc.width();
+      uint32_t height = sc.height();
+      cout << "screen_config: " << width << "x" << height << endl;
+      if (width == 0 || height == 0) {
+        width = kFallbackWidth;
+        height = kFallbackHeight;
+        cout << "  zero/invalid screen_config, falling back to " << width << "x"
+             << height << endl;
+      }
+      return make_tuple(width, height);
     }
   }
   throw runtime_error("no input channel with screen_config found");
@@ -136,28 +141,62 @@ uint8_t openInputChannel(int fd) {
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    cout << "Usage: GetEvents <socket> [screen_width screen_height]" << endl;
-    cout << "  If width/height not specified, parsed from service descriptor"
+    cout << "Usage: GetEvents <socket> [--headunit WxH] [--display WxH]"
+         << endl;
+    cout << "  --headunit WxH  headunit touch coordinate space (for scaling)"
+         << endl;
+    cout << "  --display  WxH  wayland display resolution (uinput device size)"
+         << endl;
+    cout << "  If --headunit not specified, parsed from service descriptor"
+         << endl;
+    cout << "  If --display not specified, no scaling (uinput = headunit)"
          << endl;
     exit(1);
   }
 
   auto sockFd = getSocketFd(argv[1]);
 
-  uint32_t width, height;
-  if (argc >= 4) {
-    width = stoi(argv[2]);
-    height = stoi(argv[3]);
-    cout << "screen_config: " << width << "x" << height << " (manual)" << endl;
-  } else {
-    tie(width, height) = getScreenConfig(sockFd);
+  uint32_t headWidth = 0, headHeight = 0;
+  uint32_t dispWidth = 0, dispHeight = 0;
+  for (int i = 2; i < argc; i++) {
+    if (string(argv[i]) == "--headunit" && i + 1 < argc) {
+      if (sscanf(argv[i + 1], "%ux%u", &headWidth, &headHeight) != 2)
+        throw runtime_error("invalid --headunit format, expected WxH");
+      cout << "headunit: " << headWidth << "x" << headHeight << " (manual)"
+           << endl;
+      i++;
+    } else if (string(argv[i]) == "--display" && i + 1 < argc) {
+      if (sscanf(argv[i + 1], "%ux%u", &dispWidth, &dispHeight) != 2)
+        throw runtime_error("invalid --display format, expected WxH");
+      cout << "display: " << dispWidth << "x" << dispHeight << endl;
+      i++;
+    }
   }
+
+  if (headWidth == 0 || headHeight == 0) {
+    tie(headWidth, headHeight) = getScreenConfig(sockFd);
+  }
+
+  if (dispWidth == 0 || dispHeight == 0) {
+    dispWidth = headWidth;
+    dispHeight = headHeight;
+  }
+
+  bool scaling = (dispWidth != headWidth || dispHeight != headHeight);
+  uint32_t uinputW = dispWidth;
+  uint32_t uinputH = dispHeight;
+  if (scaling)
+    cout << "scaling: " << headWidth << "x" << headHeight << " -> "
+         << uinputW << "x" << uinputH << endl;
 
   openInputChannel(sockFd);
 
-  int ufd = setupUinput(width, height);
+  int ufd = setupUinput(uinputW, uinputH);
 
+  int nextSlot = 0;
+  const int maxSlots = 10;
   set<int32_t> activeSlots;
+  map<int32_t, int> pidToSlot;
   const auto maxBufSize = 2048;
   uint8_t buffer[maxBufSize];
 
@@ -177,29 +216,57 @@ int main(int argc, char **argv) {
 
     for (auto &tl : te.touch_location()) {
       int32_t pid = tl.pid();
+      int32_t x = tl.x();
+      int32_t y = tl.y();
+      if (scaling) {
+        x = (int32_t)((int64_t)x * uinputW / headWidth);
+        y = (int32_t)((int64_t)y * uinputH / headHeight);
+      }
+      cout << "touch action=" << (int)action << " x=" << tl.x()
+           << " y=" << tl.y() << " -> " << x << "," << y
+           << " pid=" << pid << endl;
       switch (action) {
       case tag::aas::Press:
-      case tag::aas::Down:
+      case tag::aas::Down: {
+        if (pidToSlot.find(pid) == pidToSlot.end()) {
+          int slot = nextSlot;
+          nextSlot = (nextSlot + 1) % maxSlots;
+          pidToSlot[pid] = slot;
+        }
+        int slot = pidToSlot[pid];
+        emit(ufd, EV_ABS, ABS_MT_SLOT, slot);
         emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, pid);
-        emit(ufd, EV_ABS, ABS_MT_POSITION_X, tl.x());
-        emit(ufd, EV_ABS, ABS_MT_POSITION_Y, tl.y());
+        emit(ufd, EV_ABS, ABS_MT_POSITION_X, x);
+        emit(ufd, EV_ABS, ABS_MT_POSITION_Y, y);
         emit(ufd, EV_ABS, ABS_MT_TOUCH_MAJOR, 10);
         if (activeSlots.empty())
           emit(ufd, EV_KEY, BTN_TOUCH, 1);
         activeSlots.insert(pid);
         break;
-      case tag::aas::Drag:
+      }
+      case tag::aas::Drag: {
+        if (pidToSlot.find(pid) == pidToSlot.end())
+          break;
+        int slot = pidToSlot[pid];
+        emit(ufd, EV_ABS, ABS_MT_SLOT, slot);
         emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, pid);
-        emit(ufd, EV_ABS, ABS_MT_POSITION_X, tl.x());
-        emit(ufd, EV_ABS, ABS_MT_POSITION_Y, tl.y());
+        emit(ufd, EV_ABS, ABS_MT_POSITION_X, x);
+        emit(ufd, EV_ABS, ABS_MT_POSITION_Y, y);
         break;
+      }
       case tag::aas::Release:
-      case tag::aas::Up:
+      case tag::aas::Up: {
+        if (pidToSlot.find(pid) == pidToSlot.end())
+          break;
+        int slot = pidToSlot[pid];
+        emit(ufd, EV_ABS, ABS_MT_SLOT, slot);
         emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+        pidToSlot.erase(pid);
         activeSlots.erase(pid);
         if (activeSlots.empty())
           emit(ufd, EV_KEY, BTN_TOUCH, 0);
         break;
+      }
       }
     }
     emit(ufd, EV_SYN, SYN_REPORT, 0);
