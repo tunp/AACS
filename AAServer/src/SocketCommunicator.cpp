@@ -23,6 +23,7 @@ void SocketCommunicator::listenThreadMethod() {
   }
   server.sun_family = AF_UNIX;
   strcpy(server.sun_path, path.c_str());
+  unlink(path.c_str());
   if (bind(sock, (struct sockaddr *)&server, sizeof(struct sockaddr_un))) {
     throw runtime_error("bind failed");
   }
