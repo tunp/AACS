@@ -5,11 +5,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Threads REQUIRED)
 find_package(Protobuf REQUIRED)
-find_package(X11 REQUIRED)
 
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
-include_directories(${X11_INCLUDE_DIR})
-include_directories(${X11_XTest_INCLUDE_PATH})
 include_directories(include)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/../proto/CMakeLists.txt)
@@ -20,5 +17,3 @@ add_executable(GetEvents main.cpp
 )
 
 target_link_libraries(GetEvents protobuf::libprotobuf)
-target_link_libraries(GetEvents X11::X11)
-target_link_libraries(GetEvents X11::Xtst)

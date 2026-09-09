@@ -1,11 +1,15 @@
-// Distributed under GPLv3 only as specified in repository's root LICENSE file
-
 syntax="proto2";
 
 package tag.aas;
 
+import "SessionInfo.proto";
+
 message ServiceDiscoveryRequest
 {
-    required string model = 4;
-    required string manufacturer = 5;
+    optional bytes phone_icon_small = 1;
+    optional bytes phone_icon_medium = 2;
+    optional bytes phone_icon_large = 3;
+    optional string device_name = 4;
+    optional string device_brand = 5;
+    optional SessionInfo session_info = 6;
 }

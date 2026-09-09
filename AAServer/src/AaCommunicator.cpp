@@ -87,19 +87,31 @@ void AaCommunicator::handleVersionRequest(const void *buf, size_t nbytes) {
   auto versionMajor = be16_to_cpu(shortView[0]);
   auto versionMinor = be16_to_cpu(shortView[1]);
   if (versionMajor == 1)
-    sendVersionResponse(1, 5);
+    sendVersionResponse(1, 7);
   else
     throw std::runtime_error("unsupported version");
 }
 
 void AaCommunicator::sendServiceDiscoveryRequest() {
   class ServiceDiscoveryRequest sdr;
-  sdr.set_manufacturer("TAG");
-  sdr.set_model("AAServer");
+  sdr.set_device_name("AAServer");
+  sdr.set_device_brand("TAG");
+  auto *si = sdr.mutable_session_info();
+  si->set_session_uuid("aabbccdd-1234-5678-9abc-def012345678");
   auto msgString = sdr.SerializeAsString();
   std::vector<uint8_t> plainMsg;
   pushBackInt16(plainMsg, MessageType::ServiceDiscoveryRequest);
   std::copy(msgString.begin(), msgString.end(), std::back_inserter(plainMsg));
+  std::cout << "Sending ServiceDiscoveryRequest, size=" << plainMsg.size()
+            << std::endl;
+  std::cout << "  plaintext bytes:";
+  for (size_t i = 0; i < plainMsg.size(); i++) {
+    if (i % 16 == 0) std::cout << std::endl << "    ";
+    printf("%02x ", plainMsg[i]);
+  }
+  std::cout << std::endl;
+  std::cout << "  device_name=\"" << sdr.device_name()
+            << "\" device_brand=\"" << sdr.device_brand() << "\"" << std::endl;
   sendMessage(0, EncryptionType::Encrypted | FrameType::Bulk, plainMsg);
 }
 
@@ -195,6 +207,18 @@ std::vector<uint8_t>
 AaCommunicator::decryptMessage(const std::vector<uint8_t> &encryptedMsg) {
   ERR_clear_error();
 
+  std::cout << "decryptMessage: " << encryptedMsg.size() << " bytes of ciphertext" << std::endl;
+  std::cout << "  ciphertext:";
+  for (size_t i = 0; i < encryptedMsg.size(); i++) {
+    if (i % 16 == 0) std::cout << std::endl << "    ";
+    printf("%02x ", encryptedMsg[i]);
+  }
+  std::cout << std::endl;
+
+  if (encryptedMsg.size() < 5) {
+    std::cout << "  WARNING: ciphertext too small for TLS record (need >=5 bytes)" << std::endl;
+  }
+
   auto bytesWritten =
       BIO_write(readBio, encryptedMsg.data(), encryptedMsg.size());
   if (bytesWritten < 0) {
@@ -206,14 +230,32 @@ AaCommunicator::decryptMessage(const std::vector<uint8_t> &encryptedMsg) {
   if (ret < 0) {
     auto err = SSL_get_error(ssl, ret);
     ERR_print_errors_fp(stdout);
-    auto message = "SSL_read failed: " + std::to_string(ret);
-    message += " " + std::to_string(err);
-    message += " " + std::to_string(encryptedMsg.size());
-    message += " " + std::to_string(bytesWritten);
-    if (err == SSL_ERROR_SSL)
-      message += " "s + ERR_error_string(ERR_get_error(), NULL);
+    auto message = "SSL_read failed: ret=" + std::to_string(ret);
+    message += " ssl_err=" + std::to_string(err);
+    message += " cipher_len=" + std::to_string(encryptedMsg.size());
+    message += " bio_written=" + std::to_string(bytesWritten);
+    const char *errName = "UNKNOWN";
+    switch (err) {
+      case SSL_ERROR_NONE: errName = "SSL_ERROR_NONE"; break;
+      case SSL_ERROR_SSL: errName = "SSL_ERROR_SSL"; break;
+      case SSL_ERROR_WANT_READ: errName = "SSL_ERROR_WANT_READ"; break;
+      case SSL_ERROR_WANT_WRITE: errName = "SSL_ERROR_WANT_WRITE"; break;
+      case SSL_ERROR_SYSCALL: errName = "SSL_ERROR_SYSCALL"; break;
+      case SSL_ERROR_ZERO_RETURN: errName = "SSL_ERROR_ZERO_RETURN"; break;
+    }
+    message += " err_name=" + std::string(errName);
+    if (err == SSL_ERROR_SSL) {
+      unsigned long oerr = ERR_get_error();
+      if (oerr) {
+        message += " ossl_err=" + std::string(ERR_error_string(oerr, NULL));
+      }
+    }
+    if (err == SSL_ERROR_SYSCALL) {
+      message += " errno=" + std::to_string(errno);
+    }
     throw std::runtime_error(message);
   }
+  std::cout << "decryptMessage: decrypted " << ret << " bytes of plaintext" << std::endl;
   return std::vector<uint8_t>(plainBuf, plainBuf + ret);
 }
 
@@ -222,6 +264,17 @@ void AaCommunicator::handleMessageContent(const Message &message) {
   auto msg = message.content;
   const __u16 *shortView = (const __u16 *)msg.data();
   MessageType messageType = (MessageType)be16_to_cpu(shortView[0]);
+  std::cout << "handleMessageContent: ch=" << (int)message.channel
+            << " msg_type=0x" << std::hex << (int)messageType << std::dec
+            << " content_len=" << msg.size() << std::endl;
+  if (msg.size() >= 4) {
+    std::cout << "  content:";
+    for (size_t i = 0; i < msg.size() && i < 64; i++) {
+      if (i % 16 == 0) std::cout << std::endl << "    ";
+      printf("%02x ", msg[i]);
+    }
+    std::cout << std::endl;
+  }
   if (message.channel != 0) {
     handleChannelMessage(message);
   } else if (messageType == MessageType::AudioFocusResponse) {
@@ -268,14 +321,30 @@ void AaCommunicator::handlePingRequest(const void *buf, size_t nbytes) {
 }
 
 void AaCommunicator::handleSslHandshake(const void *buf, size_t nbytes) {
+  std::cout << "handleSslHandshake: received " << nbytes << " bytes" << std::endl;
+  std::cout << "  handshake data:";
+  size_t dumpLen = nbytes < 64 ? nbytes : 64;
+  for (size_t i = 0; i < dumpLen; i++) {
+    if (i % 16 == 0) std::cout << std::endl << "    ";
+    printf("%02x ", ((const uint8_t *)buf)[i]);
+  }
+  std::cout << std::endl;
   initializeSsl();
   BIO_write(readBio, buf, nbytes);
 
   auto ret = SSL_accept(ssl);
+  std::cout << "SSL_accept ret=" << ret << std::endl;
   if (ret == -1) {
     auto error = SSL_get_error(ssl, ret);
+    ERR_print_errors_fp(stdout);
+    std::cout << "  SSL_accept error=" << error << std::endl;
     if (error != SSL_ERROR_WANT_READ)
       throw runtime_error("SSL_accept failed");
+  }
+  if (ret == 1) {
+    std::cout << "  SSL handshake complete!" << std::endl;
+    std::cout << "  Protocol: " << SSL_get_version(ssl) << std::endl;
+    std::cout << "  Cipher: " << SSL_get_cipher_name(ssl) << std::endl;
   }
 
   std::vector<uint8_t> msg;
@@ -283,9 +352,10 @@ void AaCommunicator::handleSslHandshake(const void *buf, size_t nbytes) {
   auto bufferSize = 512;
   char buffer[bufferSize];
   int len;
-  while ((len = BIO_read(writeBio, buffer, bufferSize)) != -1) {
+  while ((len = BIO_read(writeBio, buffer, bufferSize)) > 0) {
     std::copy(buffer, buffer + len, std::back_inserter(msg));
   }
+  std::cout << "SSL handshake msg size=" << msg.size() << std::endl;
   sendMessage(0, EncryptionType::Plain | FrameType::Bulk, msg);
 }
 
@@ -334,6 +404,10 @@ void AaCommunicator::initializeSslContext() {
   }
   SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, &AaCommunicator::verifyCertificate);
   SSL_CTX_set_options(ctx, SSL_OP_NO_TLSv1_3);
+
+  std::cout << "SSL context initialized:" << std::endl;
+  std::cout << "  OpenSSL version: " << OpenSSL_version(OPENSSL_VERSION) << std::endl;
+  std::cout << "  TLS 1.3 disabled: yes (SSL_OP_NO_TLSv1_3)" << std::endl;
 }
 
 int AaCommunicator::verifyCertificate(int preverify_ok,
@@ -347,17 +421,95 @@ ssize_t AaCommunicator::handleMessage(int fd, const void *buf, size_t nbytes) {
   int flags = byteView[1];
   bool encrypted = flags & 0x8;
   FrameType frameType = (FrameType)(flags & 0x3);
-  int lengthRaw = *(__u16 *)(byteView + 2);
   int length = be16_to_cpu(*(__u16 *)(byteView + 2));
-  std::vector<uint8_t> msg;
+  std::cout << "handleMessage ch=" << channel << " flags=0x" << std::hex
+            << flags << std::dec << " len=" << length
+            << " encrypted=" << encrypted
+            << " nbytes=" << nbytes
+            << " frameType=" << (int)frameType << std::endl;
+  std::cout << "  raw bytes:";
+  size_t dumpLen = nbytes < 64 ? nbytes : 64;
+  for (size_t i = 0; i < dumpLen; i++) {
+    if (i % 16 == 0) std::cout << std::endl << "    ";
+    printf("%02x ", byteView[i]);
+  }
+  std::cout << std::endl;
   if (nbytes < 4 + length)
     throw std::runtime_error("nbytes<4+length");
-  std::copy(byteView + 4, byteView + 4 + length, std::back_inserter(msg));
-  Message message;
-  message.channel = channel;
-  message.flags = flags;
-  message.content = encrypted ? decryptMessage(msg) : msg;
-  handleMessageContent(message);
+
+  if (encrypted) {
+    if (frameType == FrameType::Bulk) {
+      // Single complete frame — decrypt immediately
+      std::vector<uint8_t> msg(byteView + 4, byteView + 4 + length);
+      Message message;
+      message.channel = channel;
+      message.flags = flags;
+      try {
+        message.content = decryptMessage(msg);
+        handleMessageContent(message);
+      } catch (const std::exception &ex) {
+        std::cout << "  DECRYPTION FAILED: " << ex.what() << std::endl;
+        std::cout << "  Trying raw bytes as unencrypted message..." << std::endl;
+        if (length >= 2) {
+          const __u16 *rawShort = (const __u16 *)(byteView + 4);
+          int rawMsgType = be16_to_cpu(rawShort[0]);
+          std::cout << "  Raw message type would be: 0x" << std::hex << rawMsgType << std::dec << std::endl;
+          std::cout << "  Raw content:";
+          for (int i = 0; i < length; i++) {
+            if (i % 16 == 0) std::cout << std::endl << "    ";
+            printf("%02x ", byteView[4 + i]);
+          }
+          std::cout << std::endl;
+        }
+        throw;
+      }
+    } else if (frameType == FrameType::First) {
+      // First frame of a fragmented message — start accumulating
+      // Content starts with 4-byte total length, then ciphertext
+      std::cout << "  First frame: starting reassembly" << std::endl;
+      reassembling = true;
+      reassemblyBuffer.clear();
+      if (length > 4) {
+        reassemblyBuffer.insert(reassemblyBuffer.end(), byteView + 8,
+                                byteView + 4 + length);
+      }
+    } else if (frameType == (FrameType)0) {
+      // Intermediate frame — continue accumulating
+      if (!reassembling) {
+        throw std::runtime_error("Intermediate frame without First");
+      }
+      std::cout << "  Intermediate frame: appending " << length << " bytes"
+                << std::endl;
+      reassemblyBuffer.insert(reassemblyBuffer.end(), byteView + 4,
+                              byteView + 4 + length);
+    } else if (frameType == FrameType::Last) {
+      // Last frame — finish accumulating and process
+      if (!reassembling) {
+        throw std::runtime_error("Last frame without First");
+      }
+      reassemblyBuffer.insert(reassemblyBuffer.end(), byteView + 4,
+                              byteView + 4 + length);
+      reassembling = false;
+      std::cout << "  Last frame: reassembly complete, total ciphertext="
+                << reassemblyBuffer.size() << " bytes" << std::endl;
+      Message message;
+      message.channel = channel;
+      message.flags = flags;
+      message.content = decryptMessage(reassemblyBuffer);
+      handleMessageContent(message);
+      reassemblyBuffer.clear();
+    } else {
+      throw std::runtime_error("Unknown frame type");
+    }
+  } else {
+    // Unencrypted message — no reassembly needed
+    std::vector<uint8_t> msg(byteView + 4, byteView + 4 + length);
+    Message message;
+    message.channel = channel;
+    message.flags = flags;
+    message.content = msg;
+    handleMessageContent(message);
+  }
   return length + 4;
 }
 
@@ -375,6 +527,20 @@ ssize_t AaCommunicator::getMessage(int fd, void *buf, size_t nbytes) {
   uint32_t totalLength = msg.content.size();
   std::vector<uint8_t> msgBytes;
   if (msg.flags & EncryptionType::Encrypted) {
+    std::cout << "getMessage: encrypting ch=" << (int)msg.channel
+              << " flags=0x" << std::hex << (int)msg.flags << std::dec
+              << " plaintext_len=" << (msg.content.size() - msg.offset) << std::endl;
+    std::cout << "  plaintext:";
+    {
+      size_t start = msg.offset;
+      size_t end = msg.content.size();
+      size_t dumpLen = (end - start) < 64 ? (end - start) : 64;
+      for (size_t i = 0; i < dumpLen; i++) {
+        if (i % 16 == 0) std::cout << std::endl << "    ";
+        printf("%02x ", msg.content[start + i]);
+      }
+    }
+    std::cout << std::endl;
     msgBytes.push_back(msg.channel);
     auto flags = msg.flags;
     std::vector<uint8_t>::iterator contentBegin;
@@ -413,6 +579,7 @@ ssize_t AaCommunicator::getMessage(int fd, void *buf, size_t nbytes) {
     msgBytes.push_back(flags);
     auto ret = SSL_write(ssl, contentBegin.base(), contentEnd - contentBegin);
     if (ret < 0) {
+      ERR_print_errors_fp(stdout);
       throw std::runtime_error("SSL_write error");
     }
     lk.unlock();
@@ -435,6 +602,14 @@ ssize_t AaCommunicator::getMessage(int fd, void *buf, size_t nbytes) {
       encBuf[6] = ((totalLength >> 8) & 0xff);
       encBuf[7] = ((totalLength >> 0) & 0xff);
     }
+    std::cout << "getMessage: encrypted to " << length << " bytes, total frame "
+              << (length + offset) << " bytes" << std::endl;
+    std::cout << "  ciphertext:";
+    for (size_t i = 0; i < (size_t)length && i < 64; i++) {
+      if (i % 16 == 0) std::cout << std::endl << "    ";
+      printf("%02x ", encBuf[offset + i]);
+    }
+    std::cout << std::endl;
     return length + offset;
   } else {
     sendQueue.pop_front();
@@ -550,10 +725,12 @@ void AaCommunicator::dataPump(ThreadDescriptor *t) {
 
   signal(SIGUSR1, [](int) {});
 
+  const vector<int> transientErrors = {EINTR, EAGAIN, ESHUTDOWN};
+
   for (;;) {
     try {
       auto length =
-          checkError(t->readFun(t->fd, buffer, bufSize), {EINTR, EAGAIN});
+          checkError(t->readFun(t->fd, buffer, bufSize), transientErrors);
       if (t->checkTerminate()) {
         return;
       }
@@ -561,7 +738,7 @@ void AaCommunicator::dataPump(ThreadDescriptor *t) {
       while (length > 0) {
         auto partLength =
             checkError(t->writeFun(t->fd, (char *)buffer + start, length),
-                       {EINTR, EAGAIN});
+                       transientErrors);
         if (t->checkTerminate()) {
           return;
         }

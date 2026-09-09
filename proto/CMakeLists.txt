@@ -4,6 +4,7 @@ protobuf_generate_cpp(PROTO_SRCS PROTO_HDRS
     ../proto/MediaChannelSetupResponse.proto
     ../proto/Channel.proto
     ../proto/ChannelOpenRequest.proto
+    ../proto/SessionInfo.proto
     ../proto/ServiceDiscoveryRequest.proto
     ../proto/ServiceDiscoveryResponse.proto
     ../proto/InputChannel.proto

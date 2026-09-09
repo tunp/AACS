@@ -11,6 +11,7 @@
 #include "Udc.h"
 #include "descriptors.h"
 #include "utils.h"
+#include <algorithm>
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <fcntl.h>
@@ -22,38 +23,42 @@ ssize_t ModeSwitcher::handleSwitchMessage(int fd, const void *buf,
                                           size_t nbytes) {
   const usb_functionfs_event *event = (const usb_functionfs_event *)buf;
   for (size_t n = nbytes / sizeof *event; n; --n, ++event) {
+    std::cout << "event type=" << (int)event->type << std::endl;
     if (event->type == FUNCTIONFS_SETUP) {
       const struct usb_ctrlrequest &setup = event->u.setup;
-      if (setup.bRequest == 51) {
-        auto ret = write(fd, "\002\000", 2);
-        std::cout << "Got 51, write=" << ret << std::endl;
-      } else if (setup.bRequest == 52) {
-        std::cout << "Got some info: " << setup.wIndex << "=";
-        if (setup.wLength < nbytes) {
-          std::cout << std::endl;
+      std::cout << "SETUP: bRequestType=0x" << std::hex << (int)setup.bRequestType
+                << " bRequest=" << std::dec << (int)setup.bRequest
+                << " wValue=0x" << std::hex << setup.wValue
+                << " wIndex=0x" << setup.wIndex
+                << " wLength=" << std::dec << setup.wLength << std::endl;
+      if (setup.bRequestType & USB_DIR_IN) {
+        if (setup.bRequest == 51) {
+          auto ret = write(fd, "\002\000", 2);
+          std::cout << "Got 51, write=" << ret << std::endl;
         }
-      } else if (setup.bRequest == 53) {
-        std::cout << "Got 53, exit" << std::endl;
-        return 0;
+      } else {
+        if (setup.wLength > 0) {
+          uint8_t data[256];
+          auto len = std::min((int)setup.wLength, (int)sizeof(data));
+          auto rlen = checkError(read(fd, data, len), {EINTR, EAGAIN});
+          std::cout << "Read data phase: " << rlen << " bytes" << std::endl;
+          if (setup.bRequest == 52) {
+            std::cout << "Got 52, wIndex=" << setup.wIndex << std::endl;
+          }
+        }
+        if (setup.bRequest == 53) {
+          std::cout << "Got 53, exit" << std::endl;
+          return 0;
+        }
       }
-    } else {
-      std::cout << std::string((char *)buf, nbytes) << std::endl;
     }
   }
   return nbytes;
 }
 
 void ModeSwitcher::handleSwitchToAccessoryMode(const Library &lib) {
-  Gadget initialGadget(lib, 0x12d1, 0x107e, rr("initial_state"));
+  Gadget initialGadget(lib, 0x18d1, 0x4ee1, rr("initial_state"));
   initialGadget.setStrings("TAG", "AAServer", sr("TAGAAS"));
-
-  auto lun0path = (boost::filesystem::temp_directory_path() / rr("lun0"));
-  std::ofstream ofs(lun0path.c_str(), std::ios::binary | std::ios::out);
-  ofs.seekp((4 << 20) - 1);
-  ofs.write("", 1);
-  ofs.flush();
-  MassStorageFunction ms_function(initialGadget, rr("massstorage_initial"),
-                                  lun0path.c_str());
 
   auto tmpMountpoint = boost::filesystem::temp_directory_path() /
                        rr("AAServer_mp_loopback_initial");
@@ -62,7 +67,6 @@ void ModeSwitcher::handleSwitchToAccessoryMode(const Library &lib) {
                            tmpMountpoint.c_str());
 
   Configuration configuration(initialGadget, "c0");
-  configuration.addFunction(ms_function, "massstorage_initial");
   configuration.addFunction(ffs_function, "loopback_initial");
 
   auto fd = open((tmpMountpoint / "ep0").c_str(), O_RDWR);

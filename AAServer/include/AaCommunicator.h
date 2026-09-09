@@ -81,6 +81,10 @@ class AaCommunicator {
   pcap_dumper_t *pdumper = nullptr;
   void logMessage(const Message &msg, bool direction);
 
+  // Incoming message reassembly
+  bool reassembling = false;
+  std::vector<uint8_t> reassemblyBuffer;
+
 public:
   AaCommunicator(const Library &_lib, const std::string &dumpfile);
   void setup(const Udc &udc);

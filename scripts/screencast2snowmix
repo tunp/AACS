@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+# Distributed under GPLv3 only as specified in repository's root LICENSE file
+
+# Captures the current Wayland session (wlr-screencopy through
+# xdg-desktop-portal-wlr + PipeWire) and feeds it to /tmp/aacs_mixer so
+# AAServer's video pipeline (shmsrc -> x264enc -> headunit) has a source.
+# Works with wlroots compositors (labwc/sway/...). Run in the user's Wayland
+# session, e.g.:
+#     scripts/screencast2snowmix
+#
+# Requires xdg-desktop-portal-wlr with chooser_type = none (or simple) in
+# $XDG_CONFIG_HOME/xdg-desktop-portal-wlr/config so it doesn't prompt via slurp,
+# e.g.:
+#     [screencast]
+#     chooser_type = none
+#
+# Notes:
+#  - pipewiresrc connects to the default PipeWire daemon using the node id
+#    returned by Start (the uint32 in the streams array). The OpenPipeWireRemote
+#    fd path is a last resort: portal-wlr doesn't implement it, so the fd is
+#    unusable for streaming.
+#  - use-bufferpool=false is required: the default pool never recycles buffers
+#    back to the portal, so only one frame would ever arrive.
+#  - videorate is used to resample the portal's low, variable frame rate
+#    (typically 1-2 fps) up to AACS_FPS with a fixed framerate in the shared
+#    memory caps. This needs a patched xdg-desktop-portal-wlr that timestamps
+#    frames consistently (stock 0.7.1 emits a pts=0 first frame that stalls
+#    GStreamer's clock sync).
+
+import os
+import random
+import signal
+import string
+import sys
+
+# Use the patched gst-shm plugin (skips the upstream sp_shmbuf_dec assertion
+# that crashes shmsink when a shmsrc client like AAServer connects/disconnects
+# while buffers are in flight). Falls back to the system plugin if absent.
+PATCHED_SHM_DIR = os.path.expanduser("~/.local/lib/gstreamer-1.0")
+if os.path.isfile(os.path.join(PATCHED_SHM_DIR, "libgstshm.so")):
+    os.environ["GST_PLUGIN_PATH"] = (
+        PATCHED_SHM_DIR + os.pathsep +
+        os.environ.get("GST_PLUGIN_PATH", "").strip(os.pathsep))
+
+import gi
+
+gi.require_version("Gio", "2.0")
+gi.require_version("Gst", "1.0")
+from gi.repository import Gio, GLib, Gst
+
+PORTAL_NAME = "org.freedesktop.portal.Desktop"
+PORTAL_PATH = "/org/freedesktop/portal/desktop"
+PORTAL_IFACE = "org.freedesktop.portal.ScreenCast"
+REQUEST_IFACE = "org.freedesktop.portal.Request"
+
+WIDTH = int(os.environ.get("AACS_WIDTH", 800))
+HEIGHT = int(os.environ.get("AACS_HEIGHT", 480))
+FPS = int(os.environ.get("AACS_FPS", 30))
+SOCKET_PATH = os.environ.get("AACS_MIXER_SOCKET", "/tmp/aacs_mixer")
+SHM_SIZE = WIDTH * HEIGHT * 4 * 22
+
+Gst.init(None)
+
+conn = None
+session_handle = None
+pipeline = None
+loop = GLib.MainLoop()
+pending = {}
+kept_fd = None
+
+
+def die(msg):
+    print("screencast2snowmix: {}".format(msg), file=sys.stderr)
+    sys.exit(1)
+
+
+def token(prefix):
+    return prefix + "".join(
+        random.choice(string.ascii_letters + string.digits) for _ in range(10))
+
+
+def make_options(entries):
+    dict_variant = GLib.VariantDict.new()
+    for key, value in entries.items():
+        dict_variant.insert_value(key, value)
+    return dict_variant.end()
+
+
+def call_async(method, args, kind, callback):
+    conn.call(PORTAL_NAME, PORTAL_PATH, PORTAL_IFACE, method,
+              GLib.Variant.new_tuple(*args), None,
+              Gio.DBusCallFlags.NONE, -1, None, on_call_done,
+              (kind, callback))
+
+
+def on_call_done(connection, res, user_data):
+    kind, callback = user_data
+    try:
+        ret = connection.call_finish(res)
+    except GLib.Error as e:
+        die("D-Bus call failed: {}".format(e))
+    request_path = ret.get_child_value(0).get_string()
+    pending[request_path] = (kind, callback)
+
+
+def on_response(connection, sender, object_path, interface_name, signal_name,
+                parameters, user_data):
+    if signal_name != "Response":
+        return
+    request_path = str(object_path)
+    if request_path not in pending:
+        return
+    kind, callback = pending.pop(request_path)
+    code = parameters.get_child_value(0).get_uint32()
+    results = parameters.get_child_value(1)
+    callback(kind, code, results)
+
+
+def open_pipewire_remote(callback):
+    global kept_fd
+    args = [GLib.Variant("o", session_handle), make_options({})]
+    conn.call(PORTAL_NAME, PORTAL_PATH, PORTAL_IFACE, "OpenPipeWireRemote",
+              GLib.Variant.new_tuple(*args), None, Gio.DBusCallFlags.NONE, -1,
+              None, on_fd_done, callback)
+
+
+def on_fd_done(connection, res, callback):
+    global kept_fd
+    try:
+        ret = connection.call_finish(res)
+    except GLib.Error as e:
+        die("OpenPipeWireRemote failed: {}".format(e))
+    fd = os.dup(ret.get_child_value(0).get_handle())
+    kept_fd = fd
+    callback(fd)
+
+
+def close_session():
+    global session_handle
+    if session_handle is None:
+        return
+    try:
+        conn.call(PORTAL_NAME, PORTAL_PATH, PORTAL_IFACE, "Close",
+                  GLib.Variant.new_tuple(GLib.Variant("o", session_handle)),
+                  None, Gio.DBusCallFlags.NONE, 1000, None, None, None)
+    except GLib.Error:
+        pass
+    session_handle = None
+
+
+def got_session(kind, code, results):
+    global session_handle
+    if code != 0:
+        die("CreateSession failed (code {})".format(code))
+    session_handle = results.lookup_value("session_handle", None).get_string()
+    call_async("SelectSources",
+               [GLib.Variant("o", session_handle),
+                make_options({
+                    "handle_token": GLib.Variant("s", token("r")),
+                    "types": GLib.Variant("u", 1),
+                    "multiple": GLib.Variant("b", False),
+                })],
+               "select", got_sources)
+
+
+def got_sources(kind, code, results):
+    if code != 0:
+        die("SelectSources failed (code {})".format(code))
+    call_async("Start",
+               [GLib.Variant("o", session_handle),
+                GLib.Variant("s", ""),
+                make_options({
+                    "handle_token": GLib.Variant("s", token("r")),
+                })],
+               "start", got_stream)
+
+
+def got_stream(kind, code, results):
+    if code != 0:
+        die("Start failed (code {})".format(code))
+    streams = results.lookup_value("streams", None)
+    node_id = None
+    if streams:
+        for i in range(streams.n_children()):
+            item = streams.get_child_value(i)
+            # The first element of each stream entry is the PipeWire node id
+            # as a uint32; this is what pipewiresrc path= needs. Some portal
+            # versions also advertise it under "pipewire-id".
+            value = item.get_child_value(0)
+            if value and value.get_type_string() == "u":
+                node_id = value.get_uint32()
+            props = item.get_child_value(1)
+            pw_id = props.lookup_value("pipewire-id", None)
+            if pw_id:
+                node_id = pw_id.get_uint32()
+    if node_id is not None:
+        print("capturing session via pipewire node {}".format(node_id))
+        run_pipeline("pipewiresrc path={} use-bufferpool=false".format(node_id))
+    else:
+        open_pipewire_remote(got_pipewire_fd)
+
+
+def got_pipewire_fd(fd):
+    print("capturing session via pipewire fd {}".format(fd))
+    run_pipeline("pipewiresrc fd={} use-bufferpool=false".format(fd))
+
+
+def on_error(bus, message):
+    err, debug = message.parse_error()
+    print("ERROR: {} {}".format(err.message, debug), file=sys.stderr)
+    shutdown(None, None)
+
+
+def run_pipeline(src_string):
+    global pipeline
+    try:
+        os.unlink(SOCKET_PATH)
+    except OSError:
+        pass
+    pipeline = Gst.parse_launch(
+        src_string + " ! videoconvert ! videoscale ! videorate ! "
+        "video/x-raw,format=BGRA,width={},height={},framerate={}/1 ! "
+        "shmsink socket-path={} shm-size={} wait-for-connection=false"
+        .format(WIDTH, HEIGHT, FPS, SOCKET_PATH, SHM_SIZE))
+    bus = pipeline.get_bus()
+    bus.add_signal_watch()
+    bus.connect("message::error", on_error)
+    pipeline.set_state(Gst.State.PLAYING)
+    print("feeding Wayland session to {} (Ctrl-C to stop)".format(SOCKET_PATH))
+
+
+def shutdown(sig, frame):
+    close_session()
+    loop.quit()
+    os._exit(0)
+
+
+def main():
+    global conn
+    try:
+        conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except GLib.Error as e:
+        die("cannot connect to session bus: {}".format(e))
+    conn.signal_subscribe(PORTAL_NAME, REQUEST_IFACE, "Response", None, None,
+                          Gio.DBusSignalFlags.NONE, on_response, None)
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+    call_async("CreateSession",
+               [make_options({
+                   "handle_token": GLib.Variant("s", token("r")),
+                   "session_handle_token": GLib.Variant("s", token("s")),
+               })],
+               "session", got_session)
+    loop.run()
+
+
+if __name__ == "__main__":
+    main()
