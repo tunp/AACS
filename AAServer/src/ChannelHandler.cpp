@@ -45,9 +45,10 @@ void ChannelHandler::sendChannelOpenRequest() {
                  plainMsg);
 }
 
-void ChannelHandler::expectChannelOpenResponse() {
+bool ChannelHandler::expectChannelOpenResponse() {
   std::unique_lock<std::mutex> lk(m);
-  cv.wait(lk, [=] { return gotChannelOpenResponse; });
+  return cv.wait_for(lk, std::chrono::seconds(5),
+                     [=] { return gotChannelOpenResponse; });
 }
 
 void ChannelHandler::disconnected(int clientId) {}

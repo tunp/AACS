@@ -5,11 +5,13 @@
 #include "enums.h"
 #include "utils.h"
 #include <boost/range/algorithm/max_element.hpp>
+#include <chrono>
 #include <gst/gstelement.h>
 #include <gst/gstmemory.h>
 #include <gst/gstpad.h>
 #include <gst/gstutils.h>
 #include <iostream>
+#include <sys/stat.h>
 
 #include <linux/types.h>
 
@@ -17,7 +19,6 @@ using namespace std;
 
 GstFlowReturn VideoChannelHandler::new_sample(GstElement *sink,
                                               VideoChannelHandler *_this) {
-  static bool firstSample = true;
   GstSample *sample;
   g_signal_emit_by_name(sink, "pull-sample", &sample);
   if (!sample) {
@@ -27,7 +28,8 @@ GstFlowReturn VideoChannelHandler::new_sample(GstElement *sink,
   auto buffer = gst_sample_get_buffer(sample);
 
   vector<uint8_t> msgToHeadunit;
-  if (firstSample) {
+  if (_this->firstSample) {
+    _this->firstSample = false;
     _this->openChannel();
   }
   if (buffer->pts == -1) {
@@ -46,25 +48,29 @@ GstFlowReturn VideoChannelHandler::new_sample(GstElement *sink,
                         msgToHeadunit);
 
   gst_sample_unref(sample);
-  firstSample = false;
   return GST_FLOW_OK;
+}
+
+static bool mixerSocketExists() {
+  struct stat st;
+  return stat("/tmp/aacs_mixer", &st) == 0;
 }
 
 static void error_cb(GstBus *bus, GstMessage *msg, VideoChannelHandler *_this) {
   cout << "ERROR" << endl;
 }
 
-VideoChannelHandler::VideoChannelHandler(uint8_t channelId)
-    : ChannelHandler(channelId) {
-  cout << "VideoChannelHandler: " << (int)channelId << endl;
-  channelOpened = false;
+void VideoChannelHandler::createPipeline() {
+  if (pipeline)
+    return;
+  if (!mixerSocketExists())
+    return;  // watchdogLoop will retry
 
   pipeline = gst_pipeline_new("main-pipeline");
 
   auto app_sink = gst_element_factory_make("appsink", "app_sink");
   g_object_set(app_sink, "emit-signals", TRUE, "sync", FALSE, NULL);
   g_signal_connect(app_sink, "new-sample", G_CALLBACK(new_sample), this);
-
 
   auto queue = gst_element_factory_make("queue", "queue");
   g_object_set(queue, "max-size-buffers", 2, "leaky", 2, NULL);
@@ -126,14 +132,83 @@ VideoChannelHandler::VideoChannelHandler(uint8_t channelId)
   gst_element_set_state(pipeline, GST_STATE_PLAYING);
 }
 
-VideoChannelHandler::~VideoChannelHandler() {}
+void VideoChannelHandler::restartPipeline() {
+  if (!pipeline) {
+    createPipeline();
+    return;
+  }
+  auto bus = gst_element_get_bus(pipeline);
+  gst_bus_remove_signal_watch(bus);
+  gst_object_unref(bus);
+  gst_element_set_state(pipeline, GST_STATE_NULL);
+  gst_object_unref(pipeline);
+  pipeline = nullptr;
+  firstSample = true;
+  channelOpened = false;
+  gotSetupResponse = false;
+  cv.notify_all();
+  createPipeline();
+}
+
+void VideoChannelHandler::watchdogLoop(VideoChannelHandler *_this) {
+  // shmsrc cannot start if /tmp/aacs_mixer doesn't exist yet (e.g. at boot,
+  // when the phone connects before screencast2snowmix has created the socket).
+  // A failed start lands the pipeline in PAUSED and it never recovers on its
+  // own, so rebuild it until it reaches PLAYING.
+  while (!_this->watchdogStop.load()) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    if (!_this->pipeline) {
+      // Pipeline was never created (e.g. /tmp/aacs_mixer did not exist when
+      // the VideoChannelHandler was constructed). Retry until the mixer
+      // socket appears so the video pipeline connects to the screencast.
+      _this->createPipeline();
+      continue;
+    }
+    GstState state;
+    GstState pending;
+    gst_element_get_state(_this->pipeline, &state, &pending,
+                          100 * GST_MSECOND);
+    if (state != GST_STATE_PLAYING && mixerSocketExists()) {
+      _this->restartPipeline();
+    }
+  }
+}
+
+VideoChannelHandler::VideoChannelHandler(uint8_t channelId)
+    : ChannelHandler(channelId) {
+  cout << "VideoChannelHandler: " << (int)channelId << endl;
+  channelOpened = false;
+  firstSample = true;
+  pipeline = nullptr;
+  watchdogStop = true;
+  createPipeline();
+  watchdogStop = false;
+  watchdogThread = std::thread(watchdogLoop, this);
+}
+
+VideoChannelHandler::~VideoChannelHandler() {
+  watchdogStop = true;
+  if (watchdogThread.joinable())
+    watchdogThread.join();
+  if (pipeline) {
+    auto bus = gst_element_get_bus(pipeline);
+    gst_bus_remove_signal_watch(bus);
+    gst_object_unref(bus);
+    gst_element_set_state(pipeline, GST_STATE_NULL);
+    gst_object_unref(pipeline);
+    pipeline = nullptr;
+  }
+}
 
 void VideoChannelHandler::openChannel() {
   channelOpened = true;
   ChannelHandler::openChannel();
   gotSetupResponse = false;
   sendSetupRequest();
-  expectSetupResponse();
+  if (!expectSetupResponse()) {
+    std::cout << "VideoChannelHandler: setup response timeout" << std::endl;
+    return;
+  }
 }
 
 void VideoChannelHandler::disconnected(int clientId) {
@@ -148,9 +223,10 @@ void VideoChannelHandler::sendSetupRequest() {
                  plainMsg);
 }
 
-void VideoChannelHandler::expectSetupResponse() {
+bool VideoChannelHandler::expectSetupResponse() {
   std::unique_lock<std::mutex> lk(m);
-  cv.wait(lk, [=] { return gotSetupResponse; });
+  return cv.wait_for(lk, std::chrono::seconds(5),
+                     [=] { return gotSetupResponse; });
 }
 
 void VideoChannelHandler::sendStartIndication() {
