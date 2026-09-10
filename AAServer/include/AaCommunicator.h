@@ -90,7 +90,8 @@ class AaCommunicator {
 
 public:
   AaCommunicator(const Library &_lib, const std::string &dumpfile,
-                 const std::string &gpsLink);
+                 const std::string &gpsLink,
+                 const std::string &geoclueSocket);
   void setup(const Udc &udc);
   boost::signals2::signal<void(const std::exception &ex)> error;
   boost::signals2::signal<void(int clientId, uint8_t channelNumber,

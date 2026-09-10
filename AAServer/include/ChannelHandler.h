@@ -11,7 +11,7 @@
 class ChannelHandler {
   bool gotChannelOpenResponse;
   void sendChannelOpenRequest();
-  void expectChannelOpenResponse();
+  bool expectChannelOpenResponse();
   std::mutex m;
   std::condition_variable cv;
 

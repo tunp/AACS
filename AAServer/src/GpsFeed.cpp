@@ -8,16 +8,27 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <algorithm>
 #include <cmath>
 #include <ctime>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
+#include <errno.h>
 
 GpsFeed::~GpsFeed() {
   if (masterFd >= 0)
     close(masterFd);
   if (!linkPath.empty())
     unlink(linkPath.c_str());
+  for (int fd : clients)
+    close(fd);
+  if (serverFd >= 0)
+    close(serverFd);
+  if (!socketPath.empty())
+    unlink(socketPath.c_str());
 }
 
 bool GpsFeed::open(const std::string &link) {
@@ -25,7 +36,8 @@ bool GpsFeed::open(const std::string &link) {
     return false;
   masterFd = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
   if (masterFd < 0) {
-    std::cout << "GpsFeed: posix_openpt failed: " << strerror(errno) << std::endl;
+    std::cout << "GpsFeed: posix_openpt failed: " << strerror(errno)
+              << std::endl;
     return false;
   }
   if (grantpt(masterFd) != 0 || unlockpt(masterFd) != 0) {
@@ -43,6 +55,7 @@ bool GpsFeed::open(const std::string &link) {
     return false;
   }
   ptyPath = name;
+  chmod(ptyPath.c_str(), 0666);
   unlink(link.c_str());
   if (symlink(ptyPath.c_str(), link.c_str()) != 0) {
     std::cout << "GpsFeed: symlink " << link << " -> " << ptyPath
@@ -58,6 +71,40 @@ bool GpsFeed::open(const std::string &link) {
   return true;
 }
 
+bool GpsFeed::openSocket(const std::string &path) {
+  if (path.empty())
+    return false;
+  unlink(path.c_str());
+  serverFd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (serverFd < 0) {
+    std::cout << "GpsFeed: socket() failed: " << strerror(errno) << std::endl;
+    return false;
+  }
+  struct sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+  if (bind(serverFd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    std::cout << "GpsFeed: bind(" << path << ") failed: " << strerror(errno)
+              << std::endl;
+    close(serverFd);
+    serverFd = -1;
+    return false;
+  }
+  if (listen(serverFd, 1) < 0) {
+    std::cout << "GpsFeed: listen() failed: " << strerror(errno) << std::endl;
+    close(serverFd);
+    serverFd = -1;
+    unlink(path.c_str());
+    return false;
+  }
+  chmod(path.c_str(), 0666);
+  socketPath = path;
+  enabled_ = true;
+  std::cout << "GpsFeed: feeding car GPS to GeoClue2 via " << path
+            << std::endl;
+  return true;
+}
+
 std::string GpsFeed::checksum(const std::string &body) {
   unsigned char cs = 0;
   for (char c : body)
@@ -65,11 +112,38 @@ std::string GpsFeed::checksum(const std::string &body) {
   return fmt::format("{:02X}", cs);
 }
 
-void GpsFeed::writeNmea(const std::string &sentence) {
-  if (masterFd < 0)
+void GpsFeed::acceptClients() {
+  if (serverFd < 0)
     return;
+  for (;;) {
+    int fd = accept4(serverFd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (fd < 0)
+      break;
+    std::cout << "GpsFeed: GeoClue2 connected" << std::endl;
+    clients.push_back(fd);
+  }
+}
+
+void GpsFeed::writeNmea(const std::string &sentence) {
   std::string msg = "$" + sentence + "*" + checksum(sentence) + "\r\n";
-  ::write(masterFd, msg.data(), msg.size());
+
+  if (masterFd >= 0)
+    ::write(masterFd, msg.data(), msg.size());
+
+  if (serverFd >= 0)
+    acceptClients();
+
+  auto it = clients.begin();
+  while (it != clients.end()) {
+    ssize_t n = ::write(*it, msg.data(), msg.size());
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+      std::cout << "GpsFeed: GeoClue2 disconnected" << std::endl;
+      close(*it);
+      it = clients.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 namespace {

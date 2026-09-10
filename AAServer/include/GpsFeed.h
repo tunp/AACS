@@ -4,18 +4,27 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 // Exposes the car GPS position received over the Android Auto sensor channel
-// as a virtual serial (pty) device emitting NMEA sentences. Point gpsd at the
-// device exposed through `link` and GeoClue2's built-in gpsd source will pick
-// up the location for any Linux application.
+// as NMEA sentences over a Unix domain socket.  GeoClue2's network-nmea
+// source connects to the socket and provides the location to any Linux
+// application (Organic Maps, GNOME Maps, …).
+//
+// Optionally also creates a pty + symlink for gpsd (when --gps is given).
 class GpsFeed {
   int masterFd = -1;
   std::string linkPath;
   std::string ptyPath;
+
+  int serverFd = -1;
+  std::string socketPath;
+  std::vector<int> clients;
+
   bool enabled_ = false;
 
   void writeNmea(const std::string &sentence);
+  void acceptClients();
   static std::string checksum(const std::string &body);
 
 public:
@@ -28,11 +37,14 @@ public:
   // Returns false (and prints an error) if creation failed.
   bool open(const std::string &link);
 
+  // Creates a Unix domain socket server at `path` that GeoClue2 connects to.
+  bool openSocket(const std::string &path);
+
   bool enabled() const { return enabled_; }
   const std::string &pty() const { return ptyPath; }
   const std::string &link() const { return linkPath; }
 
-  // Pushes a location fix to the pty as GPGGA/GPRMC sentences.
+  // Pushes a location fix as GPGGA/GPRMC sentences to all outputs.
   // latDeg/lonDeg are decimal degrees, speed in m/s, bearing in degrees,
   // altitude in meters, accuracy in meters (set to 0 / NAN if unknown).
   void onLocationFix(double latDeg, double lonDeg, double accuracy,

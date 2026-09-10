@@ -639,15 +639,20 @@ ssize_t AaCommunicator::handleEp0Message(int fd, const void *buf,
     if (event->type == FUNCTIONFS_SUSPEND) {
       throw std::runtime_error("ep0 suspend");
     }
+    if (event->type == FUNCTIONFS_DISABLE) {
+      throw std::runtime_error("ep0 disable (USB disconnect)");
+    }
   }
   return nbytes;
 }
 
 AaCommunicator::AaCommunicator(const Library &_lib, const std::string &dumpfile,
-                               const std::string &gpsLink)
+                               const std::string &gpsLink,
+                               const std::string &geoclueSocket)
     : lib(_lib) {
   initializeSslContext();
   gpsFeed.open(gpsLink);
+  gpsFeed.openSocket(geoclueSocket);
   fill_n(channelTypeToChannelNumber, ChannelType::MaxValue, -1);
   fill_n(channelHandlers, UINT8_MAX + 1, nullptr);
   channelHandlers[0] = new DefaultChannelHandler(0);

@@ -35,7 +35,10 @@ int main(int argc, char *argv[]) {
       "dumpfile", value<string>(), "specify pcap dumpfile for communication")(
       "gps", value<string>(),
       "path of the pty link that gpsd should read; car GPS from the AA sensor "
-      "channel is fed there as NMEA (then picked up by GeoClue2's gpsd source)");
+      "channel is fed there as NMEA (then picked up by GeoClue2's gpsd source)")(
+      "geoclue-socket", value<string>()->default_value("/var/run/gps-share.sock"),
+      "Unix domain socket path that GeoClue2 network-nmea source connects to; "
+      "car GPS from the AA sensor channel is fed there as NMEA directly");
 
   variables_map vm;
   store(parse_command_line(argc, argv, desc), vm);
@@ -53,11 +56,12 @@ int main(int argc, char *argv[]) {
   if (vm.count("gps")) {
     gpsLink = vm["gps"].as<string>();
   }
+  string geoclueSocket = vm["geoclue-socket"].as<string>();
   signal(SIGINT, signal_handler);
   gst_init(&argc, &argv);
   Library lib(configFsBasePath);
   ModeSwitcher::handleSwitchToAccessoryMode(lib);
-  AaCommunicator aac(lib, dumpfile, gpsLink);
+  AaCommunicator aac(lib, dumpfile, gpsLink, geoclueSocket);
   aac.setup(Udc::getUdcById(lib, 0));
   mutex error_mutex;
   aac.error.connect([&](const std::exception &ex) {
