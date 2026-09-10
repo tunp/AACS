@@ -39,6 +39,8 @@ add_executable(AAServer main.cpp
     src/DefaultChannelHandler.cpp
     src/VideoChannelHandler.cpp
     src/InputChannelHandler.cpp
+    src/SensorChannelHandler.cpp
+    src/GpsFeed.cpp
     ${PROTO_SRCS}
     ${PROTO_HDRS}
     ${BACKWARD_ENABLE}
@@ -54,6 +56,7 @@ target_link_libraries(AAServer protobuf::libprotobuf)
 target_link_libraries(AAServer PkgConfig::gst)
 target_link_libraries(AAServer PkgConfig::LIBPCAP)
 target_link_libraries(AAServer fmt::fmt)
+target_link_libraries(AAServer util)
 include_directories(${LIBUSBGX_INCLUDE_DIRS})
 include_directories(${LIBPCAP_INCLUDE_DIRS})
 

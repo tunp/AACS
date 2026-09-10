@@ -4,6 +4,7 @@
 #include "ChannelType.h"
 #include "Function.h"
 #include "Gadget.h"
+#include "GpsFeed.h"
 #include "Message.h"
 #include "enums.h"
 #include <boost/signals2.hpp>
@@ -73,6 +74,8 @@ class AaCommunicator {
   uint8_t channelTypeToChannelNumber[ChannelType::MaxValue];
   void handleChannelMessage(const Message &message);
 
+  GpsFeed gpsFeed;
+
   std::mutex m;
   std::condition_variable cv;
   std::vector<uint8_t> serviceDescriptor;
@@ -86,7 +89,8 @@ class AaCommunicator {
   std::vector<uint8_t> reassemblyBuffer;
 
 public:
-  AaCommunicator(const Library &_lib, const std::string &dumpfile);
+  AaCommunicator(const Library &_lib, const std::string &dumpfile,
+                 const std::string &gpsLink);
   void setup(const Udc &udc);
   boost::signals2::signal<void(const std::exception &ex)> error;
   boost::signals2::signal<void(int clientId, uint8_t channelNumber,

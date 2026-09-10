@@ -1,0 +1,15 @@
+// Distributed under GPLv3 only as specified in repository's root LICENSE file
+
+syntax="proto2";
+
+package tag.aas;
+
+message GPSLocation
+{
+    required int32 latitude = 2;
+    required int32 longitude = 3;
+    optional uint32 accuracy = 4;
+    optional int32 altitude = 5;
+    optional int32 speed = 6;
+    optional int32 bearing = 7;
+}

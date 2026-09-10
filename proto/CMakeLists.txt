@@ -11,6 +11,10 @@ protobuf_generate_cpp(PROTO_SRCS PROTO_HDRS
     ../proto/TouchConfig.proto
     ../proto/SensorChannel.proto
     ../proto/Sensor.proto
+    ../proto/SensorRequest.proto
+    ../proto/SensorStartResponse.proto
+    ../proto/GPSLocation.proto
+    ../proto/SensorEventIndication.proto
     ../proto/VendorExtensionChannel.proto
     ../proto/NavigationChannel.proto
     ../proto/MediaInputChannel.proto

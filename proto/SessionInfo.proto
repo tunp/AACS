@@ -1,0 +1,8 @@
+syntax="proto2";
+
+package tag.aas;
+
+message SessionInfo
+{
+    optional string session_uuid = 1;
+}

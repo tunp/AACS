@@ -11,6 +11,7 @@
 #include "Message.h"
 #include "PingRequest.pb.h"
 #include "PingResponse.pb.h"
+#include "SensorChannelHandler.h"
 #include "ServiceDiscoveryRequest.pb.h"
 #include "ServiceDiscoveryResponse.pb.h"
 #include "Udc.h"
@@ -134,6 +135,12 @@ void AaCommunicator::handleServiceDiscoveryResponse(const void *buf,
       channelHandlers[ch.channel_id()] =
           new InputChannelHandler(ch.channel_id(), {available_buttons.begin(),
                                                     available_buttons.end()});
+    } else if (ch.has_sensor_channel()) {
+      channelTypeToChannelNumber[ChannelType::Sensor] = ch.channel_id();
+      auto sensorChannelHandler =
+          new SensorChannelHandler(ch.channel_id(), gpsFeed);
+      channelHandlers[ch.channel_id()] = sensorChannelHandler;
+      sensorChannelHandler->start();
     } else {
       channelHandlers[ch.channel_id()] =
           new DefaultChannelHandler(ch.channel_id());
@@ -636,9 +643,11 @@ ssize_t AaCommunicator::handleEp0Message(int fd, const void *buf,
   return nbytes;
 }
 
-AaCommunicator::AaCommunicator(const Library &_lib, const std::string &dumpfile)
+AaCommunicator::AaCommunicator(const Library &_lib, const std::string &dumpfile,
+                               const std::string &gpsLink)
     : lib(_lib) {
   initializeSslContext();
+  gpsFeed.open(gpsLink);
   fill_n(channelTypeToChannelNumber, ChannelType::MaxValue, -1);
   fill_n(channelHandlers, UINT8_MAX + 1, nullptr);
   channelHandlers[0] = new DefaultChannelHandler(0);

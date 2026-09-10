@@ -53,3 +53,10 @@ enum InputChannelMessageType {
   HandshakeRequest = 0x8002,
   HandshakeResponse = 0x8003,
 };
+
+enum SensorChannelMessageType {
+  SensorRequest = 0x8001,
+  SensorStartResponse = 0x8002,
+  SensorEventIndication = 0x8003,
+  SensorError = 0x8004,
+};
