@@ -78,8 +78,9 @@ void VideoChannelHandler::createPipeline() {
   auto videoscale = gst_element_factory_make("videoscale", "videoscale");
   auto videorate = gst_element_factory_make("videorate", "videorate");
   auto x264enc = gst_element_factory_make("x264enc", "x264enc");
-  g_object_set(x264enc, "speed-preset", 1, "key-int-max", 25, "tune", 0x04,
-               NULL);
+  g_object_set(x264enc, "speed-preset", 0, "key-int-max", 25, "tune", 0x80,
+               "bitrate", 1200, "rc-lookahead", 0, "sync-lookahead", 0,
+               "sliced-threads", TRUE, "threads", 4, NULL);
   auto h264caps = gst_caps_new_simple(
       "video/x-h264", "stream-format", G_TYPE_STRING, "byte-stream", "profile",
       G_TYPE_STRING, "baseline", "width", G_TYPE_INT, 1920, "height",
@@ -290,3 +291,9 @@ bool VideoChannelHandler::handleMessageFromClient(int clientId,
   // Video is routed through snowmix
   return false;
 }
+
+
+
+
+
+
