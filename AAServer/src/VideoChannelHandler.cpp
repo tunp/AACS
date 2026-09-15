@@ -105,7 +105,7 @@ void VideoChannelHandler::createPipeline() {
   g_object_set(G_OBJECT(queue_snowmix), "leaky", 2, NULL);
   g_object_set(G_OBJECT(queue_snowmix), "max-size-buffers", 2, NULL);
   auto snowmixcaps =
-      gst_caps_new_simple("video/x-raw", "width", G_TYPE_INT, 800, "height",
+      gst_caps_new_simple("video/x-raw", "width", G_TYPE_INT, 1280, "height",
                           G_TYPE_INT, 480, "framerate", GST_TYPE_FRACTION, 30,
                           1, "format", G_TYPE_STRING, "BGRA", NULL);
   auto capsfilter_snowmix =
