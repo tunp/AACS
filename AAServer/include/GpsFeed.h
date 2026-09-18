@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,13 @@ class GpsFeed {
   std::vector<int> clients;
 
   bool enabled_ = false;
+
+  // Previous fix, used to derive speed/course when the car does not supply
+  // them (many head units omit the speed/course fields in the GPS fix).
+  bool hasPrevFix_ = false;
+  double prevLat_ = 0.0;
+  double prevLon_ = 0.0;
+  std::time_t prevTime_ = 0;
 
   void writeNmea(const std::string &sentence);
   void acceptClients();

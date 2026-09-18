@@ -76,9 +76,9 @@ bool SensorChannelHandler::handleMessageFromHeadunit(const Message &message) {
               gpsFeed.onLocationFix(
                   loc.latitude() / 10000000.0, loc.longitude() / 10000000.0,
                   loc.has_accuracy() ? loc.accuracy() : 0.0,
-                  loc.has_altitude() ? loc.altitude() : 0.0,
-                  loc.has_speed() ? loc.speed() : 0.0,
-                  loc.has_bearing() ? loc.bearing() : -1.0);
+                  loc.has_altitude() ? loc.altitude() / 1000.0 : 0.0,
+                  loc.has_speed() ? loc.speed() / 1000.0 : 0.0,
+                  loc.has_bearing() ? loc.bearing() / 10.0 : -1.0);
           }
         }
       }

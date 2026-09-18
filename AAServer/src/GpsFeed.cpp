@@ -156,6 +156,29 @@ std::string nmeaCoordinate(double deg, bool longitude) {
     return fmt::format("{:03d}{:07.4f}", degWhole, minutes);
   return fmt::format("{:02d}{:07.4f}", degWhole, minutes);
 }
+
+constexpr double kEarthRadiusMeters = 6371000.8;
+
+// Great-circle distance between two fixes in meters (haversine).
+double distanceMeters(double lat1, double lon1, double lat2, double lon2) {
+  double sinLat = std::sin((lat2 - lat1) * M_PI / 180.0 / 2.0);
+  double sinLon = std::sin((lon2 - lon1) * M_PI / 180.0 / 2.0);
+  double a = sinLat * sinLat +
+             std::cos(lat1 * M_PI / 180.0) * std::cos(lat2 * M_PI / 180.0) *
+                 sinLon * sinLon;
+  return kEarthRadiusMeters * 2.0 * std::atan2(std::sqrt(a), std::sqrt(1.0 - a));
+}
+
+// Initial bearing from fix 1 to fix 2 in degrees, in the range [0, 360).
+double bearingDegrees(double lat1, double lon1, double lat2, double lon2) {
+  double phi1 = lat1 * M_PI / 180.0;
+  double phi2 = lat2 * M_PI / 180.0;
+  double dLon = (lon2 - lon1) * M_PI / 180.0;
+  double y = std::sin(dLon) * std::cos(phi2);
+  double x = std::cos(phi1) * std::sin(phi2) -
+             std::sin(phi1) * std::cos(phi2) * std::cos(dLon);
+  return std::fmod(std::atan2(y, x) * 180.0 / M_PI + 360.0, 360.0);
+}
 } // namespace
 
 void GpsFeed::onLocationFix(double latDeg, double lonDeg, double accuracy,
@@ -165,6 +188,25 @@ void GpsFeed::onLocationFix(double latDeg, double lonDeg, double accuracy,
     return;
 
   time_t now = time(nullptr);
+  double speed = speedMps;
+  double bearing = bearingDeg;
+
+  if (hasPrevFix_ && now != prevTime_) {
+    double dt = difftime(now, prevTime_);
+    double dist = distanceMeters(prevLat_, prevLon_, latDeg, lonDeg);
+    if (dt > 0 && dist > 0) {
+      double computedSpeed = dist / dt;
+      if (speed <= 0)
+        speed = computedSpeed;
+      if ((bearing < 0 || bearing > 360) && dist > 5.0)
+        bearing = bearingDegrees(prevLat_, prevLon_, latDeg, lonDeg);
+    }
+  }
+  prevLat_ = latDeg;
+  prevLon_ = lonDeg;
+  prevTime_ = now;
+  hasPrevFix_ = true;
+
   struct tm utc;
   gmtime_r(&now, &utc);
   std::string timeStr = fmt::format("{:02d}{:02d}{:02d}.00", utc.tm_hour,
@@ -179,11 +221,11 @@ void GpsFeed::onLocationFix(double latDeg, double lonDeg, double accuracy,
   std::string lonStr = nmeaCoordinate(lonDeg, true);
 
   std::string speedField;
-  if (speedMps > 0)
-    speedField = fmt::format("{:.1f}", speedMps * 1.94384449); // m/s -> knots
+  if (speed > 0)
+    speedField = fmt::format("{:.1f}", speed * 1.94384449); // m/s -> knots
   std::string courseField;
-  if (bearingDeg >= 0 && bearingDeg <= 360)
-    courseField = fmt::format("{:.1f}", bearingDeg);
+  if (bearing >= 0 && bearing <= 360)
+    courseField = fmt::format("{:.1f}", bearing);
   std::string altField;
   if (altitude != 0)
     altField = fmt::format("{:.1f}", altitude);
