@@ -28,6 +28,17 @@ class AaCommunicator {
 
   std::mutex sendQueueMutex;
   std::deque<Message> sendQueue;
+  // The headunit link is a USB bulk endpoint with no flow control: when the
+  // phone stops draining it the ep1 pump (getMessage) blocks in write() and
+  // nothing pops sendQueue. The video channel keeps producing a
+  // MediaWithTimestampIndication frame every 33ms, so without a bound the
+  // queue grows until RAM is exhausted (the "AAServer eats all memory"
+  // symptom). sendQueueBytes tracks the queued payload size so sendMessage
+  // can discard stale frames under backpressure.
+  std::size_t sendQueueBytes = 0;
+  static constexpr std::size_t maxSendQueueBytes = 8 * 1024 * 1024;
+  int videoChannelNumber = -1;
+  bool canDropVideoFrame(std::uint8_t channel, const Message &msg) const;
   std::condition_variable sendQueueNotEmpty;
 
   std::mutex threadsMutex;

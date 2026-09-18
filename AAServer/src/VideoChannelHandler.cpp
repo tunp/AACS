@@ -6,6 +6,7 @@
 #include "utils.h"
 #include <boost/range/algorithm/max_element.hpp>
 #include <chrono>
+#include <fstream>
 #include <gst/gstelement.h>
 #include <gst/gstmemory.h>
 #include <gst/gstpad.h>
@@ -17,6 +18,17 @@
 
 using namespace std;
 
+// FNV-1a 64 over every 32nd byte: cheap enough (~0.2 ms/frame) that a static
+// screen is not slowed down, yet a real picture change flips the hash.
+static uint64_t sampleFrameHash(const uint8_t *data, gsize size) {
+  uint64_t h = 1469598103934665603ULL;
+  for (gsize i = 0; i < size; i += 32) {
+    h ^= data[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
 GstFlowReturn VideoChannelHandler::new_sample(GstElement *sink,
                                               VideoChannelHandler *_this) {
   GstSample *sample;
@@ -27,20 +39,41 @@ GstFlowReturn VideoChannelHandler::new_sample(GstElement *sink,
   }
   auto buffer = gst_sample_get_buffer(sample);
 
-  vector<uint8_t> msgToHeadunit;
   if (_this->firstSample) {
     _this->firstSample = false;
     _this->openChannel();
   }
-  if (buffer->pts == -1) {
-    pushBackInt16(msgToHeadunit, MediaMessageType::MediaIndication);
-  } else {
-    pushBackInt16(msgToHeadunit,
-                  MediaMessageType::MediaWithTimestampIndication);
-    pushBackInt64(msgToHeadunit, buffer->pts / 1000);
-  }
+
   GstMapInfo map;
   gst_buffer_map(buffer, &map, GST_MAP_READ);
+  vector<uint8_t> msgToHeadunit;
+  {
+    // Cache the encoded frame so the repeater loop can re-send it verbatim
+    // while the picture is static (see repeaterLoop).
+    unique_lock<mutex> lk(_this->streamMutex);
+    _this->lastEncodedFrame.assign(map.data, map.data + map.size);
+    _this->haveCachedFrame = true;
+    if (buffer->pts != -1) {
+      // The shm PTS carries the feeder's clock, which is offset from this
+      // host's monotonic clock by a large (and arbitrary) amount. Sending that
+      // absolute value makes the headunit schedule every frame far in the
+      // future, which shows up as tens of seconds of video latency. Use this
+      // host's monotonic clock (microseconds) instead, keeping the outgoing
+      // value monotonic across stalls/restarts.
+      int64_t pts = g_get_monotonic_time();
+      if (pts > _this->lastPts)
+        _this->lastPts = pts;
+    }
+    _this->lastEncodedAt = chrono::steady_clock::now();
+
+    if (buffer->pts == -1) {
+      pushBackInt16(msgToHeadunit, MediaMessageType::MediaIndication);
+    } else {
+      pushBackInt16(msgToHeadunit,
+                    MediaMessageType::MediaWithTimestampIndication);
+      pushBackInt64(msgToHeadunit, _this->lastPts);
+    }
+  }
   copy(map.data, map.data + map.size, back_inserter(msgToHeadunit));
   gst_buffer_unmap(buffer, &map);
   _this->sendToHeadunit(_this->channelId,
@@ -51,9 +84,79 @@ GstFlowReturn VideoChannelHandler::new_sample(GstElement *sink,
   return GST_FLOW_OK;
 }
 
+GstPadProbeReturn VideoChannelHandler::dupProbe(GstPad *pad,
+                                                GstPadProbeInfo *info,
+                                                gpointer user_data) {
+  auto *_this = static_cast<VideoChannelHandler *>(user_data);
+  if (!(GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER))
+    return GST_PAD_PROBE_OK;
+  GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+  GstMapInfo map;
+  if (!gst_buffer_map(buf, &map, GST_MAP_READ))
+    return GST_PAD_PROBE_OK;
+  uint64_t hash = sampleFrameHash(map.data, map.size);
+  gst_buffer_unmap(buf, &map);
+
+  unique_lock<mutex> lk(_this->streamMutex);
+  auto now = chrono::steady_clock::now();
+  bool duplicate = _this->havePrevHash && hash == _this->prevHash;
+  // A static picture would otherwise never reach the encoder again, so the
+  // headunit would only ever see the one cached frame (no periodic keyframes)
+  // and can latch onto a stale image. Let a frame through at least every
+  // 500 ms regardless of content to keep the stream (and its key-int-max
+  // interval) advancing; repeaterLoop smooths the result back up to 30 fps.
+  if (duplicate && now - _this->lastAllowedAt < chrono::milliseconds(500))
+    return GST_PAD_PROBE_DROP;
+  _this->prevHash = hash;
+  _this->havePrevHash = true;
+  _this->lastAllowedAt = now;
+  return GST_PAD_PROBE_OK;
+}
+
+void VideoChannelHandler::repeaterLoop(VideoChannelHandler *_this) {
+  while (!_this->repeaterStop.load()) {
+    this_thread::sleep_for(chrono::milliseconds(100));
+    vector<uint8_t> msg;
+    {
+      unique_lock<mutex> lk(_this->streamMutex);
+      if (!_this->haveCachedFrame)
+        continue;
+      auto idle = chrono::steady_clock::now() - _this->lastEncodedAt;
+      // Only a true stall (no encoded frame for 500ms) needs a keepalive. The
+      // dedup probe already lets a frame through every 500ms, so during normal
+      // motion the encoder supplies frames and this must stay silent: sending
+      // extra frames on top of the encoder doubled the rate (~60fps) and the
+      // headunit's decoder could not keep up, which built up ~30s of latency.
+      if (idle < chrono::milliseconds(500))
+        continue;
+      auto nowUs = g_get_monotonic_time();
+      if (nowUs > _this->lastPts)
+        _this->lastPts = nowUs;
+      pushBackInt16(msg, MediaMessageType::MediaWithTimestampIndication);
+      pushBackInt64(msg, _this->lastPts);
+      copy(_this->lastEncodedFrame.begin(), _this->lastEncodedFrame.end(),
+           back_inserter(msg));
+    }
+    _this->sendToHeadunit(_this->channelId,
+                          EncryptionType::Encrypted | FrameType::Bulk, msg);
+  }
+}
+
 static bool mixerSocketExists() {
   struct stat st;
   return stat("/tmp/aacs_mixer", &st) == 0;
+}
+
+// Returns the (device, inode) identity of the mixer socket. screencast2snowmix
+// unlinks and recreates it on every restart, so a changed identity means the
+// shmsrc is now attached to a dead shared memory segment.
+static bool mixerSocketIdentity(dev_t &dev, ino_t &ino) {
+  struct stat st;
+  if (stat("/tmp/aacs_mixer", &st) != 0)
+    return false;
+  dev = st.st_dev;
+  ino = st.st_ino;
+  return true;
 }
 
 static void error_cb(GstBus *bus, GstMessage *msg, VideoChannelHandler *_this) {
@@ -78,7 +181,7 @@ void VideoChannelHandler::createPipeline() {
   auto videoscale = gst_element_factory_make("videoscale", "videoscale");
   auto videorate = gst_element_factory_make("videorate", "videorate");
   auto x264enc = gst_element_factory_make("x264enc", "x264enc");
-  g_object_set(x264enc, "speed-preset", 0, "key-int-max", 25, "tune", 0x80,
+  g_object_set(x264enc, "speed-preset", 0, "key-int-max", 10, "tune", 0x80,
                "bitrate", 1200, "rc-lookahead", 0, "sync-lookahead", 0,
                "sliced-threads", TRUE, "threads", 4, NULL);
   auto h264caps = gst_caps_new_simple(
@@ -95,6 +198,7 @@ void VideoChannelHandler::createPipeline() {
   auto capsfilter_pre =
       gst_element_factory_make("capsfilter", "capsfilter_pre");
   g_object_set(capsfilter_pre, "caps", rawcaps, NULL);
+
   auto videobox = gst_element_factory_make("videobox", "videobox");
   g_object_set(G_OBJECT(videobox), "top", -180, "bottom", -180, NULL);
 
@@ -119,11 +223,19 @@ void VideoChannelHandler::createPipeline() {
 
   GSTCHECK(gst_element_link_many(shmsrc, queue_snowmix, capsfilter_snowmix,
                                  videoconvert, videoscale, videorate,
-                                 capsfilter_pre, videobox, queue, x264enc,
-                                 capsfilter_h264, app_sink, NULL));
+                                 capsfilter_pre, videobox, queue,
+                                 x264enc, capsfilter_h264, app_sink, NULL));
   gst_caps_unref(h264caps);
   gst_caps_unref(rawcaps);
   gst_caps_unref(snowmixcaps);
+
+  // Drop identical raw frames before the encoder (videoscaling chain is the
+  // first place the (BGRA) buffers can be cheaply compared). Static content
+  // is then re-sent by repeaterLoop from the cached encoded frame.
+  GstPad *shmsrc_srcpad = gst_element_get_static_pad(shmsrc, "src");
+  gst_pad_add_probe(shmsrc_srcpad, GST_PAD_PROBE_TYPE_BUFFER, dupProbe, this,
+                    nullptr);
+  gst_object_unref(shmsrc_srcpad);
 
   auto bus = gst_element_get_bus(pipeline);
   gst_bus_add_signal_watch(bus);
@@ -131,9 +243,17 @@ void VideoChannelHandler::createPipeline() {
   gst_object_unref(bus);
 
   gst_element_set_state(pipeline, GST_STATE_PLAYING);
+
+  dev_t dev;
+  ino_t ino;
+  if (mixerSocketIdentity(dev, ino)) {
+    mixerDev = dev;
+    mixerIno = ino;
+    haveMixerIdentity = true;
+  }
 }
 
-void VideoChannelHandler::restartPipeline() {
+void VideoChannelHandler::restartPipeline(bool reconnect) {
   if (!pipeline) {
     createPipeline();
     return;
@@ -144,9 +264,21 @@ void VideoChannelHandler::restartPipeline() {
   gst_element_set_state(pipeline, GST_STATE_NULL);
   gst_object_unref(pipeline);
   pipeline = nullptr;
-  firstSample = true;
-  channelOpened = false;
-  gotSetupResponse = false;
+  if (!reconnect) {
+    // A fresh start (e.g. the phone reconnected) needs a new channel setup and
+    // must not resend a frame from the previous session.
+    firstSample = true;
+    channelOpened = false;
+    gotSetupResponse = false;
+  }
+  {
+    unique_lock<mutex> lk(streamMutex);
+    if (!reconnect) {
+      lastEncodedFrame.clear();
+      haveCachedFrame = false;
+    }
+    havePrevHash = false;
+  }
   cv.notify_all();
   createPipeline();
 }
@@ -165,6 +297,24 @@ void VideoChannelHandler::watchdogLoop(VideoChannelHandler *_this) {
       _this->createPipeline();
       continue;
     }
+
+    // The feeder restarts recreate the mixer socket/shm. shmsrc keeps reading
+    // the old (now unlinked) segment and the pipeline stays PLAYING, so the
+    // state check below would never fire. Detect the identity change and
+    // rebuild, keeping the channel open and the last frame cached.
+    dev_t dev;
+    ino_t ino;
+    if (mixerSocketIdentity(dev, ino)) {
+      if (!_this->haveMixerIdentity) {
+        _this->mixerDev = dev;
+        _this->mixerIno = ino;
+        _this->haveMixerIdentity = true;
+      } else if (dev != _this->mixerDev || ino != _this->mixerIno) {
+        _this->restartPipeline(true);
+        continue;
+      }
+    }
+
     GstState state;
     GstState pending;
     gst_element_get_state(_this->pipeline, &state, &pending,
@@ -185,12 +335,17 @@ VideoChannelHandler::VideoChannelHandler(uint8_t channelId)
   createPipeline();
   watchdogStop = false;
   watchdogThread = std::thread(watchdogLoop, this);
+  repeaterStop = false;
+  repeaterThread = std::thread(repeaterLoop, this);
 }
 
 VideoChannelHandler::~VideoChannelHandler() {
   watchdogStop = true;
+  repeaterStop = true;
   if (watchdogThread.joinable())
     watchdogThread.join();
+  if (repeaterThread.joinable())
+    repeaterThread.join();
   if (pipeline) {
     auto bus = gst_element_get_bus(pipeline);
     gst_bus_remove_signal_watch(bus);

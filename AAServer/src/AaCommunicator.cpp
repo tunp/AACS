@@ -20,8 +20,10 @@
 #include "utils.h"
 #include <boost/filesystem.hpp>
 #include <boost/signals2.hpp>
+#include <chrono>
 #include <cstdint>
 #include <fcntl.h>
+#include <fstream>
 #include <fmt/core.h>
 #include <iostream>
 #include <linux/usb/functionfs.h>
@@ -68,9 +70,59 @@ void AaCommunicator::sendMessage(uint8_t channel, uint8_t flags,
   logMessage(msg, true);
   {
     std::unique_lock<std::mutex> lk(sendQueueMutex);
+    // Drop the oldest fully-unsent video frame(s) when the headunit link is
+    // backed up: the USB bulk endpoint has no flow control and its pump
+    // blocks in write() while the phone is not draining, so the video
+    // producer would otherwise grow sendQueue without bound (OOM). The
+    // message currently being chunked (offset != 0) is never dropped, and
+    // control traffic is always kept. Dropped frames cost at most one
+    // keyframe interval (key-int-max=25) of artefacts on the headunit.
+    while (sendQueueBytes + msg.content.size() > maxSendQueueBytes) {
+      auto victim = sendQueue.end();
+      for (auto it = sendQueue.begin(); it != sendQueue.end(); ++it) {
+        if (canDropVideoFrame(it->channel, *it)) {
+          victim = it;
+          break;
+        }
+      }
+      if (victim == sendQueue.end())
+        break;
+      sendQueueBytes -= victim->content.size();
+      sendQueue.erase(victim);
+    }
+    if (sendQueueBytes + msg.content.size() > maxSendQueueBytes &&
+        canDropVideoFrame(channel, msg)) {
+      // Link stalled and no stale frame left to evict: drop this frame too
+      // instead of growing past the cap.
+      return;
+    }
+    sendQueueBytes += msg.content.size();
     sendQueue.push_back(msg);
   }
   sendQueueNotEmpty.notify_all();
+}
+
+bool AaCommunicator::canDropVideoFrame(uint8_t channel,
+                                       const Message &msg) const {
+  if (videoChannelNumber < 0 ||
+      channel != static_cast<uint8_t>(videoChannelNumber))
+    return false;
+  // Do not touch a frame whose first chunk is already on the wire (or from
+  // which earlier chunks were already sent): getMessage advances offset as
+  // it splits a frame into <=2000 byte chunks.
+  if (msg.offset != 0)
+    return false;
+  // Only actual media payloads may be discarded. SetupRequest, StartIndication,
+  // VideoFocusIndication and MediaAckIndication all travel on the same video
+  // channel; dropping one of those breaks the handshake and the headunit then
+  // reports "phone does not react".
+  if (msg.content.size() < 2)
+    return false;
+  uint16_t mediaType = (static_cast<uint16_t>(msg.content[0]) << 8) |
+                       static_cast<uint16_t>(msg.content[1]);
+  return mediaType ==
+             static_cast<uint16_t>(MediaMessageType::MediaWithTimestampIndication) ||
+         mediaType == static_cast<uint16_t>(MediaMessageType::MediaIndication);
 }
 
 void AaCommunicator::sendVersionResponse(__u16 major, __u16 minor) {
@@ -127,6 +179,7 @@ void AaCommunicator::handleServiceDiscoveryResponse(const void *buf,
         ch.media_channel().media_type() ==
             MediaStreamType_Enum::MediaStreamType_Enum_Video) {
       channelTypeToChannelNumber[ChannelType::Video] = ch.channel_id();
+      videoChannelNumber = ch.channel_id();
       channelHandlers[ch.channel_id()] =
           new VideoChannelHandler(ch.channel_id());
     } else if (ch.has_input_channel()) {
@@ -557,6 +610,7 @@ ssize_t AaCommunicator::getMessage(int fd, void *buf, size_t nbytes) {
         (flags & FrameType::Bulk)) {
       contentBegin = msg.content.begin() + msg.offset;
       contentEnd = msg.content.end();
+      sendQueueBytes -= msg.content.size();
       sendQueue.pop_front();
     }
     // first frame
@@ -581,6 +635,7 @@ ssize_t AaCommunicator::getMessage(int fd, void *buf, size_t nbytes) {
       contentBegin = msg.content.begin() + msg.offset;
       contentEnd = msg.content.end();
       flags = flags | FrameType::Last;
+      sendQueueBytes -= msg.content.size();
       sendQueue.pop_front();
     }
     msgBytes.push_back(flags);
@@ -619,6 +674,7 @@ ssize_t AaCommunicator::getMessage(int fd, void *buf, size_t nbytes) {
     std::cout << std::endl;
     return length + offset;
   } else {
+    sendQueueBytes -= msg.content.size();
     sendQueue.pop_front();
     msgBytes.push_back(msg.channel);
     msgBytes.push_back(msg.flags);

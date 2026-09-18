@@ -32,6 +32,7 @@ import random
 import signal
 import string
 import sys
+import time
 
 # Use the patched gst-shm plugin (skips the upstream sp_shmbuf_dec assertion
 # that crashes shmsink when a shmsrc client like AAServer connects/disconnects
@@ -51,6 +52,7 @@ from gi.repository import Gio, GLib, Gst
 PORTAL_NAME = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
 PORTAL_IFACE = "org.freedesktop.portal.ScreenCast"
+SESSION_IFACE = "org.freedesktop.portal.Session"
 REQUEST_IFACE = "org.freedesktop.portal.Request"
 
 WIDTH = int(os.environ.get("AACS_WIDTH", 1280))
@@ -67,6 +69,14 @@ pipeline = None
 loop = GLib.MainLoop()
 pending = {}
 kept_fd = None
+
+# xdg-desktop-portal-wlr occasionally stops delivering frames after a period
+# of no damage and never resumes (the compositor keeps changing but the
+# stream stays dead), which leaves the headunit frozen on a stale image. If no
+# buffer reaches shmsink for this long, quit so the daemon loop re-creates the
+# portal session; a fresh session always yields a frame immediately.
+last_frame_at = time.monotonic()
+STALL_TIMEOUT = float(os.environ.get("AACS_STALL_TIMEOUT", 20))
 
 
 def die(msg):
@@ -139,10 +149,15 @@ def close_session():
     global session_handle
     if session_handle is None:
         return
+    # Close is a method on org.freedesktop.portal.Session, called on the
+    # session object path. Calling it on the ScreenCast interface/path (as
+    # this used to) always fails with UnknownMethod, so the portal kept the
+    # session and its PipeWire Video/Source node alive forever; after a few
+    # watchdog restarts the leaked nodes wedge the portal.
     try:
-        conn.call(PORTAL_NAME, PORTAL_PATH, PORTAL_IFACE, "Close",
-                  GLib.Variant.new_tuple(GLib.Variant("o", session_handle)),
-                  None, Gio.DBusCallFlags.NONE, 1000, None, None, None)
+        conn.call_sync(PORTAL_NAME, session_handle, SESSION_IFACE, "Close",
+                       GLib.Variant.new_tuple(), None,
+                       Gio.DBusCallFlags.NONE, 1000, None)
     except GLib.Error:
         pass
     session_handle = None
@@ -211,8 +226,27 @@ def on_error(bus, message):
     shutdown(None, None)
 
 
+def on_eos(bus, message):
+    print("stream EOS, re-creating capture session", file=sys.stderr)
+    shutdown(None, None)
+
+
+def on_sink_buffer(pad, info, user_data):
+    global last_frame_at
+    last_frame_at = time.monotonic()
+    return Gst.PadProbeReturn.OK
+
+
+def watchdog():
+    if time.monotonic() - last_frame_at > STALL_TIMEOUT:
+        print("no frame for {:.0f}s, re-creating capture session".format(
+            STALL_TIMEOUT), file=sys.stderr)
+        shutdown(None, None)
+    return True
+
+
 def run_pipeline(src_string):
-    global pipeline
+    global pipeline, last_frame_at
     try:
         os.unlink(SOCKET_PATH)
     except OSError:
@@ -220,17 +254,34 @@ def run_pipeline(src_string):
     pipeline = Gst.parse_launch(
         src_string + " ! videoconvert ! videoscale ! videorate ! "
         "video/x-raw,format=BGRA,width={},height={},framerate={}/1 ! "
-        "shmsink socket-path={} shm-size={} wait-for-connection=false"
+        "shmsink name=mixer socket-path={} shm-size={} wait-for-connection=false"
         .format(WIDTH, HEIGHT, FPS, SOCKET_PATH, SHM_SIZE))
     bus = pipeline.get_bus()
     bus.add_signal_watch()
     bus.connect("message::error", on_error)
+    bus.connect("message::eos", on_eos)
     pipeline.set_state(Gst.State.PLAYING)
+    mixer = pipeline.get_by_name("mixer")
+    if mixer is not None:
+        mixer.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER,
+                                               on_sink_buffer, None)
+    last_frame_at = time.monotonic()
     print("feeding Wayland session to {} (Ctrl-C to stop)".format(SOCKET_PATH))
 
 
 def shutdown(sig, frame):
+    global pipeline
+    # Drop the PipeWire client connection before closing the portal session so
+    # the backend can tear down the Video/Source node immediately, then let the
+    # Close round-trip complete before the process exits.
+    if pipeline is not None:
+        try:
+            pipeline.set_state(Gst.State.NULL)
+        except Exception:
+            pass
+        pipeline = None
     close_session()
+    time.sleep(0.3)
     loop.quit()
     os._exit(0)
 
@@ -245,6 +296,7 @@ def main():
                           Gio.DBusSignalFlags.NONE, on_response, None)
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
+    GLib.timeout_add_seconds(1, watchdog)
     call_async("CreateSession",
                [make_options({
                    "handle_token": GLib.Variant("s", token("r")),
