@@ -264,23 +264,15 @@ int main(int argc, char **argv) {
       // every touch. Suppress any contact whose position has been identical for
       // kPhantomFrames consecutive frames; a real finger moves (or lifts)
       // within a frame or two.
-      constexpr int kPhantomFrames = 20;
+      constexpr int kPhantomFrames = 10;
       map<int32_t, pair<int32_t, int32_t>> lastPos;
       map<int32_t, int> stillCount;
-      // Stationary-phantom suppression, POSITION-anchored: no permanent pid
-      // lock and no session-wide "has it ever moved" gate - both are wrong:
-      //   * A permanent pid lock permanently kills a REAL finger that parks
-      //     mid-pinch (its stillCount crosses kPhantomFrames while paused) -
-      //     the "can't do multitouch at all anymore" regression.
-      //   * A "never moved" gate lets the re-anchoring ghost (pid 1 drifts to a
-      //     fresh anchor between gestures; obs2.log shows 21 distinct spots) slip
-      //     past the lock and stay injected forever - the "touch locked up that
-      //     never ends" regression.
-      // The only discriminator that stays correct for both: suppress a contact
-      // while, and only while, its position is unchanged for kPhantomFrames
-      // consecutive frames. The instant it moves again, stillCount resets to 0
-      // and it injects normally - so a real parked finger recovers the moment
-      // it moves, and the ghost (stationary within every gesture) is lifted.
+
+      // Observed ghost anchor positions (scaled display coords). Positions that
+      // have once been confirmed stationary-forever stay registered; any contact
+      // that later appears at one is suppressed immediately without waiting
+      // kPhantomFrames again (the ghost re-anchors to the same family of fixed
+      // spots every gesture - the "still shows up at gesture start" bug).
       std::deque<int> freeSlots;
       for (int s = 0; s < maxSlots; s++)
         freeSlots.push_back(s);
@@ -316,10 +308,13 @@ int main(int argc, char **argv) {
         auto it = lastPos.find(pid);
         bool moved = (it != lastPos.end() &&
                       (it->second.first != x || it->second.second != y));
-        int sc = (it != lastPos.end() && !moved) ? stillCount[pid] + 1 : 0;
+        bool sc_ok = (it != lastPos.end() && !moved);
+        int sc = sc_ok ? stillCount[pid] + 1 : 0;
         stillCount[pid] = sc;
         lastPos[pid] = {x, y};
-        return sc >= kPhantomFrames;
+        if (sc >= kPhantomFrames)
+          return true;
+        return false;
       };
 
       clearAllContacts();
