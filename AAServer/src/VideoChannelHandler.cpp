@@ -39,6 +39,11 @@ GstFlowReturn VideoChannelHandler::new_sample(GstElement *sink,
   }
   auto buffer = gst_sample_get_buffer(sample);
 
+  if (_this->videoPaused.load()) {
+    gst_sample_unref(sample);
+    return GST_FLOW_OK;
+  }
+
   if (_this->firstSample) {
     _this->firstSample = false;
     _this->openChannel();
@@ -53,6 +58,12 @@ GstFlowReturn VideoChannelHandler::new_sample(GstElement *sink,
     unique_lock<mutex> lk(_this->streamMutex);
     _this->lastEncodedFrame.assign(map.data, map.data + map.size);
     _this->haveCachedFrame = true;
+    // A frame just came out of the encoder after a focus regain: the encoder
+    // was set to emit an IDR (key-int-max=1); restore the normal interval.
+    if (_this->keyPending.exchange(false)) {
+      if (_this->x264enc)
+        g_object_set(_this->x264enc, "key-int-max", 10, NULL);
+    }
     if (buffer->pts != -1) {
       // The shm PTS carries the feeder's clock, which is offset from this
       // host's monotonic clock by a large (and arbitrary) amount. Sending that
@@ -90,6 +101,10 @@ GstPadProbeReturn VideoChannelHandler::dupProbe(GstPad *pad,
   auto *_this = static_cast<VideoChannelHandler *>(user_data);
   if (!(GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER))
     return GST_PAD_PROBE_OK;
+  // While the headunit shows its own UI (native focus) no video is streamed
+  // at all; dropping here keeps the encoder idle but the pipeline warm.
+  if (_this->videoPaused.load())
+    return GST_PAD_PROBE_DROP;
   GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
   GstMapInfo map;
   if (!gst_buffer_map(buf, &map, GST_MAP_READ))
@@ -116,6 +131,8 @@ GstPadProbeReturn VideoChannelHandler::dupProbe(GstPad *pad,
 void VideoChannelHandler::repeaterLoop(VideoChannelHandler *_this) {
   while (!_this->repeaterStop.load()) {
     this_thread::sleep_for(chrono::milliseconds(100));
+    if (_this->videoPaused.load())
+      continue;
     vector<uint8_t> msg;
     {
       unique_lock<mutex> lk(_this->streamMutex);
@@ -184,6 +201,10 @@ void VideoChannelHandler::createPipeline() {
   g_object_set(x264enc, "speed-preset", 0, "key-int-max", 10, "tune", 0x80,
                "bitrate", 1200, "rc-lookahead", 0, "sync-lookahead", 0,
                "sliced-threads", TRUE, "threads", 4, NULL);
+  {
+    unique_lock<mutex> lk(streamMutex);
+    this->x264enc = x264enc;
+  }
   auto h264caps = gst_caps_new_simple(
       "video/x-h264", "stream-format", G_TYPE_STRING, "byte-stream", "profile",
       G_TYPE_STRING, "baseline", "width", G_TYPE_INT, 1920, "height",
@@ -264,6 +285,10 @@ void VideoChannelHandler::restartPipeline(bool reconnect) {
   gst_element_set_state(pipeline, GST_STATE_NULL);
   gst_object_unref(pipeline);
   pipeline = nullptr;
+  {
+    unique_lock<mutex> lk(streamMutex);
+    x264enc = nullptr;
+  }
   if (!reconnect) {
     // A fresh start (e.g. the phone reconnected) needs a new channel setup and
     // must not resend a frame from the previous session.
@@ -276,6 +301,7 @@ void VideoChannelHandler::restartPipeline(bool reconnect) {
     if (!reconnect) {
       lastEncodedFrame.clear();
       haveCachedFrame = false;
+      videoPaused = false;
     }
     havePrevHash = false;
   }
@@ -389,7 +415,7 @@ void VideoChannelHandler::sendStartIndication() {
   std::vector<uint8_t> plainMsg;
   pushBackInt16(plainMsg, MediaMessageType::StartIndication);
   plainMsg.push_back(0x08);
-  plainMsg.push_back(0x00);
+  plainMsg.push_back(0x03);
   plainMsg.push_back(0x10);
   plainMsg.push_back(0x00);
   sendToHeadunit(channelId, FrameType::Bulk | EncryptionType::Encrypted,
@@ -405,6 +431,30 @@ void VideoChannelHandler::sendVideoFocusIndication() {
   plainMsg.push_back(0x00);
   sendToHeadunit(channelId, FrameType::Bulk | EncryptionType::Encrypted,
                  plainMsg);
+}
+
+void VideoChannelHandler::setVideoFocus(bool projected) {
+  if (projected) {
+    bool wasPaused = videoPaused.exchange(false);
+    {
+      std::unique_lock<std::mutex> lk(streamMutex);
+      // Drop the stale duplicate-detection/cache state so the next raw frame
+      // is actually encoded and the repeater cannot replay an old picture.
+      haveCachedFrame = false;
+      havePrevHash = false;
+      if (x264enc) {
+        // key-int-max=1 makes x264 emit an IDR on the next encoded frame; the
+        // appsink restores it to 10 once that frame has been produced, so the
+        // headunit gets an immediate resync point when the display returns.
+        keyPending = true;
+        g_object_set(x264enc, "key-int-max", 1, NULL);
+      }
+    }
+    (void)wasPaused;
+    sendStartIndication();
+  } else {
+    videoPaused = true;
+  }
 }
 
 bool VideoChannelHandler::handleMessageFromHeadunit(const Message &message) {
@@ -426,7 +476,14 @@ bool VideoChannelHandler::handleMessageFromHeadunit(const Message &message) {
       gotSetupResponse = true;
       messageHandled = true;
     } else if (messageType == MediaMessageType::VideoFocusIndication) {
-      sendStartIndication();
+      // Payload: 08 <focus_mode> 10 <unrequested>. focus_mode 1 (PROJECTED)
+      // and 4 (PROJECTED_NO_INPUT_FOCUS) mean the headunit displays our
+      // video; 2 (NATIVE) and 3 (NATIVE_TRANSIENT) mean its own UI is shown
+      // and the phone must stop streaming until it regains projected focus.
+      uint8_t focusMode = 1;
+      if (msg.size() >= 4 && msg[2] == 0x08)
+        focusMode = msg[3];
+      setVideoFocus(focusMode == 1 || focusMode == 4);
       messageHandled = true;
     } else if (messageType == MediaMessageType::VideoFocusRequest) {
       sendVideoFocusIndication();

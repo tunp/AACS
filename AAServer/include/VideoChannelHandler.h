@@ -58,6 +58,16 @@ class VideoChannelHandler : public ChannelHandler {
 
   void createPipeline();
   void restartPipeline(bool reconnect = false);
+  // Headunit focus: VIDEO_FOCUS_PROJECTED (1/4) means the headunit shows our
+  // video, VIDEO_FOCUS_NATIVE (2/3) means it switched to its own UI and we
+  // must stop streaming. While unfocused the pipeline stays warm (buffers are
+  // dropped at the shmsrc probe) and on regaining focus the encoder is forced
+  // to emit an IDR so the decoder can resync immediately.
+  std::atomic<bool> videoPaused{false};
+  std::atomic<bool> keyPending{false};
+  GstElement *x264enc = nullptr;
+  void setVideoFocus(bool projected);
+
   static GstFlowReturn new_sample(GstElement *sink, VideoChannelHandler *_this);
   static void watchdogLoop(VideoChannelHandler *_this);
   static GstPadProbeReturn dupProbe(GstPad *pad, GstPadProbeInfo *info,
