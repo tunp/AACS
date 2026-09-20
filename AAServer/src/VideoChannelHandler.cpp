@@ -199,7 +199,7 @@ void VideoChannelHandler::createPipeline() {
   auto videorate = gst_element_factory_make("videorate", "videorate");
   auto x264enc = gst_element_factory_make("x264enc", "x264enc");
   g_object_set(x264enc, "speed-preset", 0, "key-int-max", 10, "tune", 0x80,
-               "bitrate", 1200, "rc-lookahead", 0, "sync-lookahead", 0,
+               "bitrate", 4000, "rc-lookahead", 0, "sync-lookahead", 0,
                "sliced-threads", TRUE, "threads", 4, NULL);
   {
     unique_lock<mutex> lk(streamMutex);
