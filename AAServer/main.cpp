@@ -38,7 +38,10 @@ int main(int argc, char *argv[]) {
       "channel is fed there as NMEA (then picked up by GeoClue2's gpsd source)")(
       "geoclue-socket", value<string>()->default_value("/var/run/gps-share.sock"),
       "Unix domain socket path that GeoClue2 network-nmea source connects to; "
-      "car GPS from the AA sensor channel is fed there as NMEA directly");
+      "car GPS from the AA sensor channel is fed there as NMEA directly")(
+      "debug",
+      "enable verbose per-packet/per-chunk logging (hexdumps); off by default "
+      "because the video channel alone generates thousands of lines per second");
 
   variables_map vm;
   store(parse_command_line(argc, argv, desc), vm);
@@ -48,6 +51,7 @@ int main(int argc, char *argv[]) {
     cout << desc << "\n";
     return 1;
   }
+  bool debugLog = vm.count("debug") > 0;
   string dumpfile;
   if (vm.count("dumpfile")) {
     dumpfile = vm["dumpfile"].as<string>();
@@ -62,6 +66,7 @@ int main(int argc, char *argv[]) {
   Library lib(configFsBasePath);
   ModeSwitcher::handleSwitchToAccessoryMode(lib);
   AaCommunicator aac(lib, dumpfile, gpsLink, geoclueSocket);
+  aac.setDebugLog(debugLog);
   aac.setup(Udc::getUdcById(lib, 0));
   mutex error_mutex;
   aac.error.connect([&](const std::exception &ex) {

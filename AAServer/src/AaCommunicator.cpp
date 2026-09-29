@@ -267,13 +267,16 @@ std::vector<uint8_t>
 AaCommunicator::decryptMessage(const std::vector<uint8_t> &encryptedMsg) {
   ERR_clear_error();
 
-  std::cout << "decryptMessage: " << encryptedMsg.size() << " bytes of ciphertext" << std::endl;
-  std::cout << "  ciphertext:";
-  for (size_t i = 0; i < encryptedMsg.size(); i++) {
-    if (i % 16 == 0) std::cout << std::endl << "    ";
-    printf("%02x ", encryptedMsg[i]);
+  if (debugLog) {
+    std::cout << "decryptMessage: " << encryptedMsg.size()
+              << " bytes of ciphertext" << std::endl;
+    std::cout << "  ciphertext:";
+    for (size_t i = 0; i < encryptedMsg.size(); i++) {
+      if (i % 16 == 0) std::cout << std::endl << "    ";
+      printf("%02x ", encryptedMsg[i]);
+    }
+    std::cout << std::endl;
   }
-  std::cout << std::endl;
 
   if (encryptedMsg.size() < 5) {
     std::cout << "  WARNING: ciphertext too small for TLS record (need >=5 bytes)" << std::endl;
@@ -315,7 +318,10 @@ AaCommunicator::decryptMessage(const std::vector<uint8_t> &encryptedMsg) {
     }
     throw std::runtime_error(message);
   }
-  std::cout << "decryptMessage: decrypted " << ret << " bytes of plaintext" << std::endl;
+  if (debugLog) {
+    std::cout << "decryptMessage: decrypted " << ret
+              << " bytes of plaintext" << std::endl;
+  }
   return std::vector<uint8_t>(plainBuf, plainBuf + ret);
 }
 
@@ -327,7 +333,7 @@ void AaCommunicator::handleMessageContent(const Message &message) {
   std::cout << "handleMessageContent: ch=" << (int)message.channel
             << " msg_type=0x" << std::hex << (int)messageType << std::dec
             << " content_len=" << msg.size() << std::endl;
-  if (msg.size() >= 4) {
+  if (debugLog && msg.size() >= 4) {
     std::cout << "  content:";
     for (size_t i = 0; i < msg.size() && i < 64; i++) {
       if (i % 16 == 0) std::cout << std::endl << "    ";
@@ -487,13 +493,15 @@ ssize_t AaCommunicator::handleMessage(int fd, const void *buf, size_t nbytes) {
             << " encrypted=" << encrypted
             << " nbytes=" << nbytes
             << " frameType=" << (int)frameType << std::endl;
-  std::cout << "  raw bytes:";
-  size_t dumpLen = nbytes < 64 ? nbytes : 64;
-  for (size_t i = 0; i < dumpLen; i++) {
-    if (i % 16 == 0) std::cout << std::endl << "    ";
-    printf("%02x ", byteView[i]);
+  if (debugLog) {
+    std::cout << "  raw bytes:";
+    size_t dumpLen = nbytes < 64 ? nbytes : 64;
+    for (size_t i = 0; i < dumpLen; i++) {
+      if (i % 16 == 0) std::cout << std::endl << "    ";
+      printf("%02x ", byteView[i]);
+    }
+    std::cout << std::endl;
   }
-  std::cout << std::endl;
   if (nbytes < 4 + length)
     throw std::runtime_error("nbytes<4+length");
 
@@ -526,7 +534,9 @@ ssize_t AaCommunicator::handleMessage(int fd, const void *buf, size_t nbytes) {
     } else if (frameType == FrameType::First) {
       // First frame of a fragmented message — start accumulating
       // Content starts with 4-byte total length, then ciphertext
-      std::cout << "  First frame: starting reassembly" << std::endl;
+      if (debugLog) {
+        std::cout << "  First frame: starting reassembly" << std::endl;
+      }
       reassembling = true;
       reassemblyBuffer.clear();
       if (length > 4) {
@@ -538,8 +548,10 @@ ssize_t AaCommunicator::handleMessage(int fd, const void *buf, size_t nbytes) {
       if (!reassembling) {
         throw std::runtime_error("Intermediate frame without First");
       }
-      std::cout << "  Intermediate frame: appending " << length << " bytes"
-                << std::endl;
+      if (debugLog) {
+        std::cout << "  Intermediate frame: appending " << length << " bytes"
+                  << std::endl;
+      }
       reassemblyBuffer.insert(reassemblyBuffer.end(), byteView + 4,
                               byteView + 4 + length);
     } else if (frameType == FrameType::Last) {
@@ -550,8 +562,10 @@ ssize_t AaCommunicator::handleMessage(int fd, const void *buf, size_t nbytes) {
       reassemblyBuffer.insert(reassemblyBuffer.end(), byteView + 4,
                               byteView + 4 + length);
       reassembling = false;
-      std::cout << "  Last frame: reassembly complete, total ciphertext="
-                << reassemblyBuffer.size() << " bytes" << std::endl;
+      if (debugLog) {
+        std::cout << "  Last frame: reassembly complete, total ciphertext="
+                  << reassemblyBuffer.size() << " bytes" << std::endl;
+      }
       Message message;
       message.channel = channel;
       message.flags = flags;
@@ -587,20 +601,23 @@ ssize_t AaCommunicator::getMessage(int fd, void *buf, size_t nbytes) {
   uint32_t totalLength = msg.content.size();
   std::vector<uint8_t> msgBytes;
   if (msg.flags & EncryptionType::Encrypted) {
-    std::cout << "getMessage: encrypting ch=" << (int)msg.channel
-              << " flags=0x" << std::hex << (int)msg.flags << std::dec
-              << " plaintext_len=" << (msg.content.size() - msg.offset) << std::endl;
-    std::cout << "  plaintext:";
-    {
-      size_t start = msg.offset;
-      size_t end = msg.content.size();
-      size_t dumpLen = (end - start) < 64 ? (end - start) : 64;
-      for (size_t i = 0; i < dumpLen; i++) {
-        if (i % 16 == 0) std::cout << std::endl << "    ";
-        printf("%02x ", msg.content[start + i]);
+    if (debugLog) {
+      std::cout << "getMessage: encrypting ch=" << (int)msg.channel
+                << " flags=0x" << std::hex << (int)msg.flags << std::dec
+                << " plaintext_len=" << (msg.content.size() - msg.offset)
+                << std::endl;
+      std::cout << "  plaintext:";
+      {
+        size_t start = msg.offset;
+        size_t end = msg.content.size();
+        size_t dumpLen = (end - start) < 64 ? (end - start) : 64;
+        for (size_t i = 0; i < dumpLen; i++) {
+          if (i % 16 == 0) std::cout << std::endl << "    ";
+          printf("%02x ", msg.content[start + i]);
+        }
       }
+      std::cout << std::endl;
     }
-    std::cout << std::endl;
     msgBytes.push_back(msg.channel);
     auto flags = msg.flags;
     std::vector<uint8_t>::iterator contentBegin;
@@ -664,14 +681,17 @@ ssize_t AaCommunicator::getMessage(int fd, void *buf, size_t nbytes) {
       encBuf[6] = ((totalLength >> 8) & 0xff);
       encBuf[7] = ((totalLength >> 0) & 0xff);
     }
-    std::cout << "getMessage: encrypted to " << length << " bytes, total frame "
-              << (length + offset) << " bytes" << std::endl;
-    std::cout << "  ciphertext:";
-    for (size_t i = 0; i < (size_t)length && i < 64; i++) {
-      if (i % 16 == 0) std::cout << std::endl << "    ";
-      printf("%02x ", encBuf[offset + i]);
+    if (debugLog) {
+      std::cout << "getMessage: encrypted to " << length
+                << " bytes, total frame " << (length + offset) << " bytes"
+                << std::endl;
+      std::cout << "  ciphertext:";
+      for (size_t i = 0; i < (size_t)length && i < 64; i++) {
+        if (i % 16 == 0) std::cout << std::endl << "    ";
+        printf("%02x ", encBuf[offset + i]);
+      }
+      std::cout << std::endl;
     }
-    std::cout << std::endl;
     return length + offset;
   } else {
     sendQueueBytes -= msg.content.size();

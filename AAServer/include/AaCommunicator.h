@@ -36,9 +36,19 @@ class AaCommunicator {
   // symptom). sendQueueBytes tracks the queued payload size so sendMessage
   // can discard stale frames under backpressure.
   std::size_t sendQueueBytes = 0;
-  static constexpr std::size_t maxSendQueueBytes = 8 * 1024 * 1024;
+  // The headunit drains the video channel at a fraction of the encoder rate
+  // (observed ~0.6 Mbps vs a 4 Mbps stream, one frame per MediaAckIndication).
+  // The backlog the headunit sits behind is maxSendQueueBytes / drain rate, so
+  // an 8 MB cap meant roughly 2 minutes of lag. 1 MB bounds the staleness to
+  // a few seconds; sendMessage drops the oldest frames under backpressure so
+  // the headunit still always receives the freshest content it can consume.
+  static constexpr std::size_t maxSendQueueBytes = 1 * 1024 * 1024;
   int videoChannelNumber = -1;
   bool canDropVideoFrame(std::uint8_t channel, const Message &msg) const;
+  // When false, per-packet/per-chunk hexdumps and "reassemble finished" spam
+  // are suppressed. The video channel alone produced thousands of log lines
+  // per second, which contended for CPU in the same path that pumps video.
+  bool debugLog = false;
   std::condition_variable sendQueueNotEmpty;
 
   std::mutex threadsMutex;
@@ -104,6 +114,7 @@ public:
                  const std::string &gpsLink,
                  const std::string &geoclueSocket);
   void setup(const Udc &udc);
+  void setDebugLog(bool enabled) { debugLog = enabled; }
   boost::signals2::signal<void(const std::exception &ex)> error;
   boost::signals2::signal<void(int clientId, uint8_t channelNumber,
                                bool specific, std::vector<uint8_t> data)>
