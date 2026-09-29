@@ -233,7 +233,15 @@ void GpsFeed::onLocationFix(double latDeg, double lonDeg, double accuracy,
   writeNmea(fmt::format("GPRMC,{0},A,{1},{2},{3},{4},{5},{6},{7},,,A", timeStr,
                         latStr, latHemis, lonStr, lonHemis, speedField,
                         courseField, dateStr));
-  writeNmea(fmt::format("GPGGA,{0},{1},{2},{3},{4},1,0,0.0,{5},M,0.0,M,,",
-                        timeStr, latStr, latHemis, lonStr, lonHemis,
+  // GeoClue has no accuracy field in NMEA; it derives one from the GGA HDOP
+  // with a coarse lookup (get_accuracy_from_hdop, src/gclue-location.c):
+  //   <= 1 -> 0 m   <= 2 -> 1 m   <= 5 -> 3 m   <= 10 -> 50 m   <= 20 -> 100 m
+  // HDOP 0.0 therefore reports 0 m, which clients such as Organic Maps and
+  // Geocode treat as invalid. 1.5 falls in the (1, 2] bucket, so GeoClue
+  // reports 1 m. Only GGA can set the accuracy (a lone RMC falls back to 5 m),
+  // so both sentences above must be emitted.
+  constexpr double kHdop = 1.5;
+  writeNmea(fmt::format("GPGGA,{0},{1},{2},{3},{4},1,0,{5:0.1f},{6},M,0.0,M,,",
+                        timeStr, latStr, latHemis, lonStr, lonHemis, kHdop,
                         altField));
 }
