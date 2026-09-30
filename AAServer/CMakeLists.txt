@@ -38,6 +38,7 @@ add_executable(AAServer main.cpp
     src/ChannelHandler.cpp
     src/DefaultChannelHandler.cpp
     src/VideoChannelHandler.cpp
+    src/AudioChannelHandler.cpp
     src/InputChannelHandler.cpp
     src/SensorChannelHandler.cpp
     src/GpsFeed.cpp

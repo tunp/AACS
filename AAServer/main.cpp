@@ -41,7 +41,12 @@ int main(int argc, char *argv[]) {
       "car GPS from the AA sensor channel is fed there as NMEA directly")(
       "debug",
       "enable verbose per-packet/per-chunk logging (hexdumps); off by default "
-      "because the video channel alone generates thousands of lines per second");
+      "because the video channel alone generates thousands of lines per second")(
+      "audio", value<string>()->implicit_value("monitor"),
+      "stream this host's audio to the headunit's media audio channel so it is "
+      "audible in the car; without a value (or with 'monitor') the monitor of "
+      "the default PipeWire sink is tapped, otherwise the value is a PipeWire "
+      "node id or node.name to tap instead; off when the flag is absent");
 
   variables_map vm;
   store(parse_command_line(argc, argv, desc), vm);
@@ -61,11 +66,14 @@ int main(int argc, char *argv[]) {
     gpsLink = vm["gps"].as<string>();
   }
   string geoclueSocket = vm["geoclue-socket"].as<string>();
+  // Empty means the audio media channel keeps its DefaultChannelHandler relay
+  // behaviour, which is what AAServer has always done.
+  string audioSource = vm.count("audio") ? vm["audio"].as<string>() : "";
   signal(SIGINT, signal_handler);
   gst_init(&argc, &argv);
   Library lib(configFsBasePath);
   ModeSwitcher::handleSwitchToAccessoryMode(lib);
-  AaCommunicator aac(lib, dumpfile, gpsLink, geoclueSocket);
+  AaCommunicator aac(lib, dumpfile, gpsLink, geoclueSocket, audioSource);
   aac.setDebugLog(debugLog);
   aac.setup(Udc::getUdcById(lib, 0));
   mutex error_mutex;

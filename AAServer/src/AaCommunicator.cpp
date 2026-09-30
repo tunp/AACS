@@ -1,6 +1,8 @@
 // Distributed under GPLv3 only as specified in repository's root LICENSE file
 
 #include "AaCommunicator.h"
+#include "AudioChannelHandler.h"
+#include "AudioType.pb.h"
 #include "Channel.pb.h"
 #include "ChannelOpenRequest.pb.h"
 #include "Configuration.h"
@@ -85,9 +87,23 @@ void AaCommunicator::sendMessage(uint8_t channel, uint8_t flags,
           break;
         }
       }
+      if (victim == sendQueue.end()) {
+        // No stale video frame left to evict, so the link is wedged. Audio is
+        // only shed once its own backlog is over budget, because dropping a
+        // packet is audible and a bounded delay is the lesser evil.
+        for (auto it = sendQueue.begin(); it != sendQueue.end(); ++it) {
+          if (audioQueueBytes > maxAudioQueueBytes &&
+              canDropAudioPacket(it->channel, *it)) {
+            victim = it;
+            break;
+          }
+        }
+      }
       if (victim == sendQueue.end())
         break;
       sendQueueBytes -= victim->content.size();
+      if (isAudioMediaPacket(victim->channel, *victim))
+        audioQueueBytes -= victim->content.size();
       sendQueue.erase(victim);
     }
     if (sendQueueBytes + msg.content.size() > maxSendQueueBytes &&
@@ -96,10 +112,45 @@ void AaCommunicator::sendMessage(uint8_t channel, uint8_t flags,
       // instead of growing past the cap.
       return;
     }
+    if (canDropAudioPacket(channel, msg) &&
+        audioQueueBytes + msg.content.size() > maxAudioQueueBytes) {
+      // The headunit is not draining the audio channel at all. Queueing more
+      // would only grow the delay without bound.
+      if (++droppedAudioPackets % 100 == 0)
+        cout << "AaCommunicator: dropped " << droppedAudioPackets
+             << " audio packets, headunit is not consuming the audio channel"
+             << endl;
+      return;
+    }
+    if (isAudioMediaPacket(channel, msg))
+      audioQueueBytes += msg.content.size();
     sendQueueBytes += msg.content.size();
     sendQueue.push_back(msg);
   }
   sendQueueNotEmpty.notify_all();
+}
+
+bool AaCommunicator::isAudioMediaPacket(uint8_t channel,
+                                        const Message &msg) const {
+  if (audioChannelNumber < 0 ||
+      channel != static_cast<uint8_t>(audioChannelNumber))
+    return false;
+  if (msg.content.size() < 2)
+    return false;
+  uint16_t mediaType = (static_cast<uint16_t>(msg.content[0]) << 8) |
+                       static_cast<uint16_t>(msg.content[1]);
+  return mediaType ==
+             static_cast<uint16_t>(MediaMessageType::MediaWithTimestampIndication) ||
+         mediaType == static_cast<uint16_t>(MediaMessageType::MediaIndication);
+}
+
+bool AaCommunicator::canDropAudioPacket(uint8_t channel,
+                                        const Message &msg) const {
+  // Do not touch a packet whose first chunk is already on the wire, same as
+  // for video frames.
+  if (msg.offset != 0)
+    return false;
+  return isAudioMediaPacket(channel, msg);
 }
 
 bool AaCommunicator::canDropVideoFrame(uint8_t channel,
@@ -168,6 +219,15 @@ void AaCommunicator::sendServiceDiscoveryRequest() {
   sendMessage(0, EncryptionType::Encrypted | FrameType::Bulk, plainMsg);
 }
 
+// The headunit advertises several audio media channels: Speech (navigation
+// prompts, 16 kHz mono) and Media (48 kHz stereo, what a player streams). Only
+// the Media one carries desktop audio, so leave Speech to the default relay.
+static bool isPlayableAudioChannel(const tag::aas::MediaChannel &mediaChannel) {
+  return !mediaChannel.has_audio_type() ||
+         mediaChannel.audio_type() ==
+             tag::aas::AudioType_Enum::AudioType_Enum_Media;
+}
+
 void AaCommunicator::handleServiceDiscoveryResponse(const void *buf,
                                                     size_t nbytes) {
   serviceDescriptor = vector<uint8_t>((uint8_t *)buf, (uint8_t *)buf + nbytes);
@@ -182,6 +242,53 @@ void AaCommunicator::handleServiceDiscoveryResponse(const void *buf,
       videoChannelNumber = ch.channel_id();
       channelHandlers[ch.channel_id()] =
           new VideoChannelHandler(ch.channel_id());
+    } else if (ch.has_media_channel() &&
+               ch.media_channel().media_type() ==
+                   MediaStreamType_Enum::MediaStreamType_Enum_Audio &&
+               isPlayableAudioChannel(ch.media_channel())) {
+      if (!audioSource.empty()) {
+        // The headunit offers the audio we play on its own media channel (the
+        // Speech one is for navigation prompts and has a different rate), and
+        // only when --audio asked for it: without the flag the channel stays
+        // the DefaultChannelHandler relay it has always been.
+        // AudioFormat carries the defaults for fields the headunit left
+        // unset, and maxAudioQueueBytes below is derived from it, so only
+        // overwrite what the descriptor actually specifies - a zero here
+        // would mean a zero byte budget and drop every audio packet.
+        AudioChannelHandler::AudioFormat format;
+        if (ch.media_channel().audio_configs_size() > 0) {
+          auto &cfg = ch.media_channel().audio_configs(0);
+          if (cfg.sample_rate() > 0)
+            format.sampleRate = cfg.sample_rate();
+          if (cfg.bits_per_sample() > 0)
+            format.bitsPerSample = cfg.bits_per_sample();
+          if (cfg.channel_count() > 0)
+            format.channelCount = cfg.channel_count();
+        }
+        channelTypeToChannelNumber[ChannelType::Audio] = ch.channel_id();
+        audioChannelNumber = ch.channel_id();
+        // Half a second of audio is the most the headunit may fall behind
+        // before the backlog is trimmed; see sendMessage.
+        maxAudioQueueBytes =
+            static_cast<std::size_t>(format.sampleRate) * format.channelCount *
+            (format.bitsPerSample / 8) / 2;
+        auto audioHandler = new AudioChannelHandler(ch.channel_id(), format,
+                                                    audioSource);
+        audioHandler->sendToClient.connect(
+            [this](int clientId, uint8_t channelNumber, bool specific,
+                   std::vector<uint8_t> data) {
+              gotMessage(clientId, channelNumber, specific, data);
+            });
+        audioHandler->sendToHeadunit.connect(
+            [this](uint8_t channelNumber, uint8_t flags,
+                   std::vector<uint8_t> data) {
+              sendMessage(channelNumber, flags, data);
+            });
+        channelHandlers[ch.channel_id()] = audioHandler;
+      } else {
+        channelHandlers[ch.channel_id()] =
+            new DefaultChannelHandler(ch.channel_id());
+      }
     } else if (ch.has_input_channel()) {
       channelTypeToChannelNumber[ChannelType::Input] = ch.channel_id();
       auto available_buttons = ch.input_channel().available_buttons();
@@ -344,7 +451,26 @@ void AaCommunicator::handleMessageContent(const Message &message) {
   if (message.channel != 0) {
     handleChannelMessage(message);
   } else if (messageType == MessageType::AudioFocusResponse) {
+    // The answer to the AudioFocusRequest the audio media channel sends on
+    // the control channel before it starts streaming. Streaming does not wait
+    // for it (a headunit that ignores the request still plays the stream), so
+    // this is informational only; the relay to the local socket clients is
+    // unchanged.
+    cout << "got audio focus response (len=" << msg.size() << ")" << endl;
     handleChannelMessage(message);
+  } else if (messageType == MessageType::AudioFocusRequest) {
+    // The headunit is asking us for audio focus (it wants to play something
+    // itself). Granting it is all that is required; we do not tear our own
+    // stream down, the headunit decides what is audible.
+    cout << "got audio focus request, granting" << endl;
+    std::vector<uint8_t> plainMsg;
+    pushBackInt16(plainMsg, MessageType::AudioFocusResponse);
+    sendMessage(0, EncryptionType::Encrypted | FrameType::Bulk, plainMsg);
+  } else if (messageType == MessageType::VoiceSessionRequest) {
+    // The headunit started a voice session. There is no voice backend on this
+    // side, so just note it instead of falling through to the throw below
+    // (which would tear down the whole session).
+    cout << "got voice session request, ignoring" << endl;
   } else if (messageType == MessageType::NavigationFocusResponse) {
     handleChannelMessage(message);
   } else if (messageType == MessageType::VersionRequest) {
@@ -628,6 +754,8 @@ ssize_t AaCommunicator::getMessage(int fd, void *buf, size_t nbytes) {
       contentBegin = msg.content.begin() + msg.offset;
       contentEnd = msg.content.end();
       sendQueueBytes -= msg.content.size();
+      if (isAudioMediaPacket(msg.channel, msg))
+        audioQueueBytes -= msg.content.size();
       sendQueue.pop_front();
     }
     // first frame
@@ -653,6 +781,8 @@ ssize_t AaCommunicator::getMessage(int fd, void *buf, size_t nbytes) {
       contentEnd = msg.content.end();
       flags = flags | FrameType::Last;
       sendQueueBytes -= msg.content.size();
+      if (isAudioMediaPacket(msg.channel, msg))
+        audioQueueBytes -= msg.content.size();
       sendQueue.pop_front();
     }
     msgBytes.push_back(flags);
@@ -695,6 +825,8 @@ ssize_t AaCommunicator::getMessage(int fd, void *buf, size_t nbytes) {
     return length + offset;
   } else {
     sendQueueBytes -= msg.content.size();
+    if (isAudioMediaPacket(msg.channel, msg))
+      audioQueueBytes -= msg.content.size();
     sendQueue.pop_front();
     msgBytes.push_back(msg.channel);
     msgBytes.push_back(msg.flags);
@@ -724,8 +856,9 @@ ssize_t AaCommunicator::handleEp0Message(int fd, const void *buf,
 
 AaCommunicator::AaCommunicator(const Library &_lib, const std::string &dumpfile,
                                const std::string &gpsLink,
-                               const std::string &geoclueSocket)
-    : lib(_lib) {
+                               const std::string &geoclueSocket,
+                               const std::string &_audioSource)
+    : lib(_lib), audioSource(_audioSource) {
   initializeSslContext();
   gpsFeed.open(gpsLink);
   gpsFeed.openSocket(geoclueSocket);
@@ -742,6 +875,9 @@ AaCommunicator::AaCommunicator(const Library &_lib, const std::string &dumpfile,
         sendMessage(channelNumber, flags, data);
       });
   cout << "dumpfile: " << dumpfile << endl;
+  if (!audioSource.empty())
+    cout << "audio: streaming to the headunit's media audio channel from "
+         << audioSource << endl;
 
   if (!dumpfile.empty()) {
     pd = pcap_open_dead(DLT_NULL, 65535);

@@ -45,6 +45,19 @@ class AaCommunicator {
   static constexpr std::size_t maxSendQueueBytes = 1 * 1024 * 1024;
   int videoChannelNumber = -1;
   bool canDropVideoFrame(std::uint8_t channel, const Message &msg) const;
+  // Audio is a real time stream: dropping a packet is audible, so it is only
+  // shed once the audio backlog on its own exceeds maxAudioQueueBytes, which
+  // bounds the delay instead of the memory. Video frames are always the first
+  // thing evicted, they are cheap to lose.
+  int audioChannelNumber = -1;
+  std::size_t audioQueueBytes = 0;
+  std::size_t maxAudioQueueBytes = 0;
+  std::size_t droppedAudioPackets = 0;
+  bool isAudioMediaPacket(std::uint8_t channel, const Message &msg) const;
+  bool canDropAudioPacket(std::uint8_t channel, const Message &msg) const;
+  // Empty disables the audio media channel entirely. "monitor" (or any other
+  // value) is handed to AudioChannelHandler as the PipeWire tap to read.
+  std::string audioSource;
   // When false, per-packet/per-chunk hexdumps and "reassemble finished" spam
   // are suppressed. The video channel alone produced thousands of log lines
   // per second, which contended for CPU in the same path that pumps video.
@@ -112,7 +125,8 @@ class AaCommunicator {
 public:
   AaCommunicator(const Library &_lib, const std::string &dumpfile,
                  const std::string &gpsLink,
-                 const std::string &geoclueSocket);
+                 const std::string &geoclueSocket,
+                 const std::string &audioSource = "");
   void setup(const Udc &udc);
   void setDebugLog(bool enabled) { debugLog = enabled; }
   boost::signals2::signal<void(const std::exception &ex)> error;
