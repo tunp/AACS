@@ -197,6 +197,12 @@ void VideoChannelHandler::createPipeline() {
   auto videoconvert = gst_element_factory_make("videoconvert", "videoconvert");
   auto videoscale = gst_element_factory_make("videoscale", "videoscale");
   auto videorate = gst_element_factory_make("videorate", "videorate");
+  // drop-only: videorate is a frame *generator*. The shmsrc delivers fewer
+  // buffers per second than the negotiated 30 fps, so a generating videorate
+  // duplicates the previous frame to fill the timeline - which silently undid
+  // dupProbe and fed x264 15-30 fps of identical frames (~120 kB/s of pure
+  // keyframes for a static desktop). With drop-only it can only remove frames.
+  g_object_set(G_OBJECT(videorate), "drop-only", TRUE, NULL);
   auto x264enc = gst_element_factory_make("x264enc", "x264enc");
   g_object_set(x264enc, "speed-preset", 0, "key-int-max", 10, "tune", 0x80,
                "bitrate", 4000, "rc-lookahead", 0, "sync-lookahead", 0,
