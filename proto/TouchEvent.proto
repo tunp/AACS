@@ -10,5 +10,10 @@ import "TouchLocation.proto";
 message TouchEvent
 {
     repeated TouchLocation touch_location = 1;
+    // Index into touch_location of the pointer the touch_action applies to.
+    // Every other entry in touch_location is a contact that is still down and
+    // has merely moved. Required in practice: Android Auto rejects an input
+    // report whose touch_index is >= touch_location.size().
+    optional int32 touch_index = 2;
     required TouchAction touch_action = 3;
 }

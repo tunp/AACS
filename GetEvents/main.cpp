@@ -3,13 +3,17 @@
 #include "InputEvent.pb.h"
 #include "ServiceDiscoveryResponse.pb.h"
 #include "TouchAction.pb.h"
+#include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <fcntl.h>
 #include <iostream>
 #include <linux/input.h>
 #include <linux/uinput.h>
+#include <poll.h>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -17,6 +21,7 @@
 #include <set>
 #include <map>
 #include <deque>
+#include <utility>
 #include <vector>
 
 using namespace std;
@@ -150,6 +155,32 @@ int setupUinput(uint32_t width, uint32_t height) {
 constexpr uint32_t kFallbackWidth = 1920;
 constexpr uint32_t kFallbackHeight = 1080;
 
+// The headunit streams Drag frames continuously while a contact is down, so no
+// traffic at all for this long means nothing is being held any more. Without
+// this a dropped socket or a wedged headunit leaves a contact down forever -
+// the original "stuck touch that never ends".
+//
+// This also has to cover the headunit's habit of simply never sending the Up
+// for a second finger: measured live, 8 of 19 Down actions for the second
+// pointer had no matching Up, and every watchdog firing found exactly that one
+// orphan still down. At 3000 ms that left a finger sitting on the desktop for
+// three seconds after most two-finger gestures, which reads as a stuck touch.
+//
+// The floor is set by the largest legitimate gap in the stream rather than the
+// typical one. Measured over a live session the inter-frame gaps were p50 17 ms,
+// p90 52 ms, p99 633 ms and max 938 ms, so anything under ~1 s would start
+// cutting off fingers that are legitimately held still. Tune with --idle-ms.
+constexpr int kDefaultIdleMs = 1000;
+
+// uinput ABS_MT_TRACKING_ID max, see setupUinput().
+constexpr int32_t kMaxTrackingId = 65535;
+
+int64_t nowMs() {
+  return chrono::duration_cast<chrono::milliseconds>(
+             chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 tuple<uint32_t, uint32_t> getScreenConfig(int fd) {
   sendMessage(fd, (const uint8_t *)"\x02\x00\x00", 3);
   auto resp = recvMessage(fd);
@@ -188,6 +219,11 @@ uint8_t openInputChannel(int fd) {
   return channelId;
 }
 
+// When --log is given the per-event trace also goes to a file. The daemon
+// runs GetEvents with its stdio on a socket, so the wire view is otherwise
+// not readable while a touch is stuck.
+ofstream logFile;
+
 int main(int argc, char **argv) {
   if (argc < 2) {
     cout << "Usage: GetEvents <socket> [--headunit WxH] [--display WxH]"
@@ -196,11 +232,43 @@ int main(int argc, char **argv) {
          << endl;
     cout << "  --display  WxH  wayland display resolution (uinput device size)"
          << endl;
+    cout << "  --idle-ms    N  lift everything if no touch event arrives for N ms"
+         << endl;
+    cout << "               (default " << kDefaultIdleMs << ")" << endl;
     cout << "  If --headunit not specified, parsed from service descriptor"
          << endl;
     cout << "  If --display not specified, no scaling (uinput = headunit)"
          << endl;
     exit(1);
+  }
+
+  string logPath;
+  int idleMs = kDefaultIdleMs;
+  for (int i = 2; i < argc; i++) {
+if (string(argv[i]) == "--idle-ms" && i + 1 < argc) {
+      idleMs = atoi(argv[++i]);
+      cout << "idle watchdog: " << idleMs << " ms" << endl;
+    } else if (string(argv[i]) == "--log" && i + 1 < argc) {
+      logPath = argv[++i];
+      cout << "log: " << logPath << endl;
+    }
+  }
+
+  auto trace = [&](const string &line) {
+    cout << line << endl;
+    if (logFile.is_open()) {
+      logFile << line << "\n";
+      logFile.flush();
+    }
+  };
+
+  if (!logPath.empty()) {
+    logFile.open(logPath, ios::app);
+    if (!logFile.is_open()) {
+      cerr << "GetEvents: cannot open log " << logPath << endl;
+      exit(1);
+    }
+    trace("---- GetEvents start ----");
   }
 
   uint32_t headWidth = 0, headHeight = 0;
@@ -228,6 +296,127 @@ int main(int argc, char **argv) {
   // instance; the compositor (labwc/libinput) can end up still reading the old
   // one, so touches silently stop landing on the desktop.
   int ufd = -1;
+
+  // ------------------------------------------------------------------
+  // Touch state
+  //
+  // touch_location is a snapshot of every contact the headunit currently holds
+  // down, not a delta, and touch_index names the single entry that touch_action
+  // applies to - the rest have merely moved. Android Auto rejects an input
+  // report whose touch_index is >= touch_location.size() (see the client's
+  // decoder), and this headunit does send one on every event.
+  //
+  // Ignoring touch_index is what made touch stick. Applying the action to
+  // *every* entry re-pressed contacts that were already down each time an
+  // additional finger landed, and lifted all of them whenever any one of them
+  // was released.
+  //
+  // This state deliberately lives outside the connect/retry loop below: the
+  // uinput device outlives the socket, so a contact that is down when the
+  // socket dies must still be lifted, and a reconnect must not inherit it.
+  struct Contact {
+    int slot;
+    int trackingId;
+  };
+  map<int32_t, Contact> contacts; // headunit pid -> contact on the wire
+  map<int, int32_t> slotToPid;
+  set<int> freeSlots;
+  for (int i = 0; i < maxSlots; i++)
+    freeSlots.insert(i);
+  bool warnedNoIndex = false;
+  int nextTrackingId = 1;
+
+  // Hand out our own tracking ids instead of forwarding the headunit pids.
+  // Linux caps MT slots at 16 bit, and a headunit is free to reuse a pid for a
+  // different finger, which would make libinput miss the lift.
+  auto allocTrackingId = [&]() -> int {
+    for (int tries = 0; tries <= kMaxTrackingId; tries++) {
+      int candidate = nextTrackingId;
+      nextTrackingId = nextTrackingId >= kMaxTrackingId ? 1 : nextTrackingId + 1;
+      bool taken = false;
+      for (auto &kv : contacts)
+        if (kv.second.trackingId == candidate) {
+          taken = true;
+          break;
+        }
+      if (!taken)
+        return candidate;
+    }
+    return nextTrackingId;
+  };
+
+  // BTN_TOUCH must be emitted at most once per frame and must always agree
+  // with whether anything is actually held. Deriving it per press/release
+  // instead lets a release and the next press inside one frame emit
+  // BTN_TOUCH 0 followed by BTN_TOUCH 1, which leaves libinput with a touch
+  // that starts and ends in the same frame and never gets released - the
+  // finger stays stuck on the desktop.
+  bool touchActive = false;
+  auto syncBtnTouch = [&]() {
+    bool want = !contacts.empty();
+    if (want == touchActive)
+      return;
+    emit(ufd, EV_KEY, BTN_TOUCH, want ? 1 : 0);
+    touchActive = want;
+  };
+
+  auto releasePid = [&](int32_t pid) {
+    auto it = contacts.find(pid);
+    if (it == contacts.end())
+      return;
+    trace("  uinput release pid=" + to_string(pid) + " slot=" +
+          to_string(it->second.slot));
+    emit(ufd, EV_ABS, ABS_MT_SLOT, it->second.slot);
+    emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+    bool wasLast = contacts.size() == 1;
+    slotToPid.erase(it->second.slot);
+    freeSlots.insert(it->second.slot);
+    contacts.erase(it);
+    (void)wasLast;
+  };
+
+  auto pressPid = [&](int32_t pid, int32_t x, int32_t y) {
+    if (contacts.count(pid) || freeSlots.empty())
+      return;
+    int slot = *freeSlots.begin();
+    trace("  uinput press pid=" + to_string(pid) + " slot=" +
+          to_string(slot) + " at " + to_string(x) + "," + to_string(y));
+    freeSlots.erase(freeSlots.begin());
+    int trackingId = allocTrackingId();
+    emit(ufd, EV_ABS, ABS_MT_SLOT, slot);
+    emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, trackingId);
+    emit(ufd, EV_ABS, ABS_MT_POSITION_X, x);
+    emit(ufd, EV_ABS, ABS_MT_POSITION_Y, y);
+    contacts[pid] = {slot, trackingId};
+    slotToPid[slot] = pid;
+  };
+
+  auto movePid = [&](int32_t pid, int32_t x, int32_t y) {
+    auto it = contacts.find(pid);
+    if (it == contacts.end())
+      return;
+    emit(ufd, EV_ABS, ABS_MT_SLOT, it->second.slot);
+    emit(ufd, EV_ABS, ABS_MT_POSITION_X, x);
+    emit(ufd, EV_ABS, ABS_MT_POSITION_Y, y);
+  };
+
+  auto clearAllContacts = [&]() {
+    while (!contacts.empty())
+      releasePid(contacts.begin()->first);
+    // Sweep every slot, not just the ones we know about. A freshly created
+    // uinput device reports ABS_MT_TRACKING_ID = 0 in every slot, which
+    // libinput reads as a finger down in slot 0, so the device has to be told
+    // explicitly that nothing is held - on the first connect, after a socket
+    // error, and when the idle watchdog fires.
+    for (int s = 0; s < maxSlots; s++) {
+    trace("  uinput sweep slot " + to_string(s));
+      emit(ufd, EV_ABS, ABS_MT_SLOT, s);
+      emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+    }
+    syncBtnTouch();
+    emit(ufd, EV_SYN, SYN_REPORT, 0);
+  };
+
   while (true) {
     int sockFd;
     while (true) {
@@ -254,74 +443,32 @@ int main(int argc, char **argv) {
       if (ufd < 0)
         ufd = setupUinput(dw, dh);
       openInputChannel(sockFd);
-
-      set<int32_t> activeSlots;
-      map<int32_t, int> pidToSlot;
-      map<int, int32_t> slotToPid;
-      // The headunit reports a stationary secondary contact (pid 1) down in
-      // every frame at a fixed position, even during single-finger gestures.
-      // Injecting it makes the compositor/apps see a two-finger gesture for
-      // every touch. Suppress any contact whose position has been identical for
-      // kPhantomFrames consecutive frames; a real finger moves (or lifts)
-      // within a frame or two.
-      constexpr int kPhantomFrames = 10;
-      map<int32_t, pair<int32_t, int32_t>> lastPos;
-      map<int32_t, int> stillCount;
-
-      // Observed ghost anchor positions (scaled display coords). Positions that
-      // have once been confirmed stationary-forever stay registered; any contact
-      // that later appears at one is suppressed immediately without waiting
-      // kPhantomFrames again (the ghost re-anchors to the same family of fixed
-      // spots every gesture - the "still shows up at gesture start" bug).
-      std::deque<int> freeSlots;
-      for (int s = 0; s < maxSlots; s++)
-        freeSlots.push_back(s);
-
-      auto releasePid = [&](int32_t pid) {
-        auto it = pidToSlot.find(pid);
-        if (it == pidToSlot.end())
-          return;
-        int slot = it->second;
-        emit(ufd, EV_ABS, ABS_MT_SLOT, slot);
-        emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, -1);
-        pidToSlot.erase(it);
-        slotToPid.erase(slot);
-        freeSlots.push_back(slot);
-        activeSlots.erase(pid);
-        if (activeSlots.empty())
-          emit(ufd, EV_KEY, BTN_TOUCH, 0);
-      };
-
-      auto clearAllContacts = [&]() {
-        for (int s = 0; s < maxSlots; s++) {
-          emit(ufd, EV_ABS, ABS_MT_SLOT, s);
-          emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, -1);
-        }
-        emit(ufd, EV_KEY, BTN_TOUCH, 0);
-        emit(ufd, EV_SYN, SYN_REPORT, 0);
-      };
-
-      // Returns true when the contact is a stationary phantom that must not be
-      // injected (and should be lifted if it already is). Position tracking is
-      // in scaled display coordinates; keep it in sync with the (0,0) skip.
-      auto isPhantomPid = [&](int32_t pid, int32_t x, int32_t y) {
-        auto it = lastPos.find(pid);
-        bool moved = (it != lastPos.end() &&
-                      (it->second.first != x || it->second.second != y));
-        bool sc_ok = (it != lastPos.end() && !moved);
-        int sc = sc_ok ? stillCount[pid] + 1 : 0;
-        stillCount[pid] = sc;
-        lastPos[pid] = {x, y};
-        if (sc >= kPhantomFrames)
-          return true;
-        return false;
-      };
-
       clearAllContacts();
 
       uint8_t buffer[maxBufSize];
 
       while (true) {
+        // Wait for the next packet, but never forever. The headunit streams
+        // Drag frames continuously while a contact is down, so no traffic at
+        // all for idleMs means nothing is really held any more. Without this a
+        // wedged headunit or a dropped socket leaves a contact down until the
+        // next reconnect - the original "stuck touch that never ends".
+        struct pollfd pfd = {sockFd, POLLIN, 0};
+        int pr = poll(&pfd, 1, idleMs);
+        if (pr < 0) {
+          if (errno == EINTR)
+            continue;
+          throw runtime_error("poll failed");
+        }
+        if (pr == 0) {
+          if (!contacts.empty()) {
+            cerr << "watchdog: no touch event for " << idleMs
+                 << "ms with " << contacts.size()
+                 << " contact(s) down, releasing" << endl;
+            clearAllContacts();
+          }
+          continue;
+        }
         auto realSize = read(sockFd, buffer, maxBufSize);
         if (realSize <= 0)
           throw runtime_error("socket read failed");
@@ -336,107 +483,139 @@ int main(int argc, char **argv) {
 
         auto &te = ie.touch_event();
         auto action = te.touch_action();
+        int64_t t = nowMs();
 
-        switch (action) {
-        case tag::aas::Press:
-        case tag::aas::Down: {
-          set<int32_t> framePids;
-          for (auto &tl : te.touch_location())
-            framePids.insert(tl.pid());
-          vector<int32_t> stale;
-          for (int32_t p : activeSlots)
-            if (framePids.find(p) == framePids.end())
-              stale.push_back(p);
-          for (int32_t p : stale)
-            releasePid(p);
-          for (auto &tl : te.touch_location()) {
-            int32_t pid = tl.pid();
-            int32_t x = tl.x();
-            int32_t y = tl.y();
-            if (scaling) {
-              x = (int32_t)((int64_t)x * dw / hw);
-              y = (int32_t)((int64_t)y * dh / hh);
-            }
-            cout << "touch action=" << (int)action << " x=" << tl.x()
-                 << " y=" << tl.y() << " -> " << x << "," << y << " pid=" << pid
-                 << endl;
-            if (x == 0 && y == 0)
-              continue;
-            if (isPhantomPid(pid, x, y)) {
-              releasePid(pid);
-              continue;
-            }
-            int slot;
-            if (pidToSlot.find(pid) != pidToSlot.end()) {
-              slot = pidToSlot[pid];
-            } else {
-              if (freeSlots.empty()) {
-                int32_t owner = slotToPid.begin()->second;
-                releasePid(owner);
-              }
-              slot = freeSlots.front();
-              freeSlots.pop_front();
-              pidToSlot[pid] = slot;
-              slotToPid[slot] = pid;
-            }
-            emit(ufd, EV_ABS, ABS_MT_SLOT, slot);
-            emit(ufd, EV_ABS, ABS_MT_TRACKING_ID, pid);
-            emit(ufd, EV_ABS, ABS_MT_POSITION_X, x);
-            emit(ufd, EV_ABS, ABS_MT_POSITION_Y, y);
-            emit(ufd, EV_ABS, ABS_MT_TOUCH_MAJOR, 10);
-            if (activeSlots.empty())
-              emit(ufd, EV_KEY, BTN_TOUCH, 1);
-            activeSlots.insert(pid);
+        // Decode into a list that keeps the raw array index, because
+        // touch_index refers to the headunit's array positions. The headunit
+        // zero-fills the unused tail of a fixed-size array, and those padding
+        // entries reuse pid 0 - leaving them in would make an already released
+        // pid 0 look like it is still reported and its contact would never be
+        // lifted.
+        vector<tuple<int32_t, int32_t, int32_t, bool>> locs; // pid, x, y, pad
+        locs.reserve(te.touch_location_size());
+        for (auto &tl : te.touch_location()) {
+          int32_t rx = (int32_t)tl.x(), ry = (int32_t)tl.y();
+          int32_t x = rx, y = ry;
+          if (scaling) {
+            x = (int32_t)((int64_t)rx * dw / hw);
+            y = (int32_t)((int64_t)ry * dh / hh);
           }
-          break;
+          if (x < 0)
+            x = 0;
+          if (y < 0)
+            y = 0;
+          if (x > (int32_t)dw - 1)
+            x = (int32_t)dw - 1;
+          if (y > (int32_t)dh - 1)
+            y = (int32_t)dh - 1;
+          locs.push_back(make_tuple(tl.pid(), x, y, rx == 0 && ry == 0));
         }
-        case tag::aas::Drag: {
-          for (auto &tl : te.touch_location()) {
-            int32_t pid = tl.pid();
-            if (pidToSlot.find(pid) == pidToSlot.end())
-              continue;
-            int32_t x = tl.x();
-            int32_t y = tl.y();
-            if (scaling) {
-              x = (int32_t)((int64_t)x * dw / hw);
-              y = (int32_t)((int64_t)y * dh / hh);
-            }
-            cout << "touch action=" << (int)action << " x=" << tl.x()
-                 << " y=" << tl.y() << " -> " << x << "," << y << " pid=" << pid
+
+        // Resolve which entry the action belongs to. Android Auto rejects an
+        // input report whose touch_index is outside touch_location, so a
+        // well-behaved headunit always points at a real contact.
+        //
+        // A headunit that sends no touch_index at all gets the old behaviour of
+        // applying the action to every reported contact, which is wrong for
+        // multitouch but is the only thing that can be guessed. An index that is
+        // out of range, or that points at a zero-filled padding slot, is
+        // treated as naming no contact: down/up actions are then left to the
+        // stale sweep and the self-heal below rather than being smeared over
+        // contacts that did not ask for them.
+        int actionIdx = -1;
+        bool perPointer = false;
+        if (te.has_touch_index()) {
+          int32_t idx = te.touch_index();
+          if (idx >= 0 && idx < (int32_t)locs.size() && !get<3>(locs[idx])) {
+            actionIdx = idx;
+            perPointer = true;
+          } else if (!warnedNoIndex) {
+            warnedNoIndex = true;
+            cerr << "warning: touch_index " << idx << " of " << locs.size()
+                 << " reported touch locations names no contact, ignoring it"
                  << endl;
-            if (x == 0 && y == 0)
-              continue;
-            if (isPhantomPid(pid, x, y)) {
-              releasePid(pid);
-              continue;
-            }
-            int slot = pidToSlot[pid];
-            emit(ufd, EV_ABS, ABS_MT_SLOT, slot);
-            emit(ufd, EV_ABS, ABS_MT_POSITION_X, x);
-            emit(ufd, EV_ABS, ABS_MT_POSITION_Y, y);
           }
-          break;
+        } else {
+          perPointer = false;
         }
-        case tag::aas::Release:
-        case tag::aas::Up: {
-          for (auto &tl : te.touch_location()) {
-            int32_t pid = tl.pid();
-            cout << "touch action=" << (int)action << " x=" << tl.x()
-                 << " y=" << tl.y() << " pid=" << pid << endl;
-             releasePid(pid);
-             // No stationary-frame decay here. The phantom never moves and
-             // never lifts across the entire headunit session; halving its
-             // history on every release re-arms it for ~half a second at the
-             // start of every single touch (exactly the bug being reported).
-             // stillCount only ever resets when the contact actually moves.
-           }
-          break;
+
+        trace("touch action=" + to_string((int)action) + " idx=" +
+              to_string(actionIdx < 0 ? -1 : actionIdx) + " n=" +
+              to_string(locs.size()));
+
+        set<int32_t> framePids;
+        vector<tuple<int32_t, int32_t, int32_t>> toPress, toMove;
+        vector<int32_t> toRelease;
+
+        for (int i_ = 0; i_ < (int)locs.size(); ++i_) {
+          auto [pid, x, y, pad] = locs[i_];
+          if (pad)
+            continue;
+          framePids.insert(pid);
+          bool actioned = !perPointer || (i_ == actionIdx);
+          bool down = false, up = false;
+          if (actioned) {
+            switch (action) {
+            case tag::aas::Press:
+            case tag::aas::Down:
+              down = true;
+              break;
+            case tag::aas::Release:
+            case tag::aas::Up:
+              up = true;
+              break;
+            default: // Drag, and any action we do not know
+              break;
+            }
+          }
+          trace("  ptr[" + to_string(i_) + "] pid=" + to_string(pid) + " -> " +
+                to_string(x) + "," + to_string(y) + (actioned ? " *" : "") +
+                (pad ? " PAD" : "") + (down ? " DOWN" : up ? " UP" : ""));
+          if (down)
+            toPress.push_back(make_tuple(pid, x, y));
+          else if (up)
+            toRelease.push_back(pid);
+          else if (contacts.count(pid))
+            toMove.push_back(make_tuple(pid, x, y));
+          // Reported but never pressed: ignore it. The headunit keeps a
+          // second pointer in touch_location at a fixed anchor with no action
+          // attached, on every single-finger gesture. Inventing a contact for
+          // it here is what made every one-finger pan arrive as a two-finger
+          // pinch. Only an explicit Press/Down may create a contact.
         }
-        }
+
+        // Press is by definition the first contact, so nothing else may still
+        // be held; Release is by definition the last one. Enforcing that keeps
+        // the evdev stream consistent with what libinput expects and clears
+        // contacts the headunit forgot about.
+        if (perPointer && (action == tag::aas::Press ||
+                           action == tag::aas::Release))
+          for (auto &kv : contacts)
+            toRelease.push_back(kv.first);
+
+        // Anything held that the headunit no longer reports has vanished
+        // without a release. This used to run only for Press/Down, so a contact
+        // that disappeared in the middle of a run of Drag frames stayed down
+        // until the next reconnect.
+        for (auto &kv : contacts)
+          if (!framePids.count(kv.first))
+            toRelease.push_back(kv.first);
+
+        // Lift first so slots are free for the presses below.
+        for (int32_t pid : toRelease)
+          releasePid(pid);
+        for (auto &[pid, x, y] : toPress)
+          pressPid(pid, x, y);
+        for (auto &[pid, x, y] : toMove)
+          movePid(pid, x, y);
+
+        syncBtnTouch();
         emit(ufd, EV_SYN, SYN_REPORT, 0);
       }
+
     } catch (const exception &e) {
       cerr << "GetEvents: " << e.what() << ", reconnecting" << endl;
+      clearAllContacts();
       close(sockFd);
       sleep(1);
     }
