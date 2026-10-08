@@ -105,6 +105,25 @@ bool GpsFeed::openSocket(const std::string &path) {
   return true;
 }
 
+bool GpsFeed::openCsvLog(const std::string &path) {
+  if (path.empty())
+    return false;
+  csvLog.open(path, std::ios::out | std::ios::app);
+  if (!csvLog.is_open()) {
+    std::cout << "GpsFeed: cannot open CSV log " << path << ": "
+              << strerror(errno) << std::endl;
+    return false;
+  }
+  csvLog.seekp(0, std::ios::end);
+  if (csvLog.tellp() == 0)
+    csvLog << "utc,latitude,longitude,accuracy_m,altitude_m,speed_mps,"
+              "bearing_deg\n";
+  csvLog.flush();
+  enabled_ = true;
+  std::cout << "GpsFeed: logging car GPS fixes to " << path << std::endl;
+  return true;
+}
+
 std::string GpsFeed::checksum(const std::string &body) {
   unsigned char cs = 0;
   for (char c : body)
@@ -206,6 +225,20 @@ void GpsFeed::onLocationFix(double latDeg, double lonDeg, double accuracy,
   prevLon_ = lonDeg;
   prevTime_ = now;
   hasPrevFix_ = true;
+
+  if (csvLog.is_open()) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm utcMs;
+    gmtime_r(&ts.tv_sec, &utcMs);
+    csvLog << fmt::format("{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}.{:03d}Z,"
+                          "{:.7f},{:.7f},{:.1f},{:.1f},{:.3f},{:.1f}\n",
+                          utcMs.tm_year + 1900, utcMs.tm_mon + 1,
+                          utcMs.tm_mday, utcMs.tm_hour, utcMs.tm_min,
+                          utcMs.tm_sec, ts.tv_nsec / 1000000, latDeg, lonDeg,
+                          accuracy, altitude, speed, bearing);
+    csvLog.flush();
+  }
 
   struct tm utc;
   gmtime_r(&now, &utc);

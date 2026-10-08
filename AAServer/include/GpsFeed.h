@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <ctime>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,9 @@ class GpsFeed {
   int serverFd = -1;
   std::string socketPath;
   std::vector<int> clients;
+
+  // Optional CSV log of the received fixes (enabled with --gps-log).
+  std::ofstream csvLog;
 
   bool enabled_ = false;
 
@@ -47,6 +51,11 @@ public:
 
   // Creates a Unix domain socket server at `path` that GeoClue2 connects to.
   bool openSocket(const std::string &path);
+
+  // Appends every received location fix as a CSV row to `path`
+  // (columns: utc,latitude,longitude,accuracy_m,altitude_m,speed_mps,
+  // bearing_deg).  A header row is written when the file is empty.
+  bool openCsvLog(const std::string &path);
 
   bool enabled() const { return enabled_; }
   const std::string &pty() const { return ptyPath; }

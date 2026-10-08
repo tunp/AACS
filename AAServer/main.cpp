@@ -39,6 +39,10 @@ int main(int argc, char *argv[]) {
       "geoclue-socket", value<string>()->default_value("/var/run/gps-share.sock"),
       "Unix domain socket path that GeoClue2 network-nmea source connects to; "
       "car GPS from the AA sensor channel is fed there as NMEA directly")(
+      "gps-log", value<string>(),
+      "append every car GPS fix received on the AA sensor channel to this CSV "
+      "file (columns: utc,latitude,longitude,accuracy_m,altitude_m,speed_mps,"
+      "bearing_deg)")(
       "debug",
       "enable verbose per-packet/per-chunk logging (hexdumps); off by default "
       "because the video channel alone generates thousands of lines per second")(
@@ -69,11 +73,16 @@ int main(int argc, char *argv[]) {
   // Empty means the audio media channel keeps its DefaultChannelHandler relay
   // behaviour, which is what AAServer has always done.
   string audioSource = vm.count("audio") ? vm["audio"].as<string>() : "";
+  string gpsCsvLog;
+  if (vm.count("gps-log")) {
+    gpsCsvLog = vm["gps-log"].as<string>();
+  }
   signal(SIGINT, signal_handler);
   gst_init(&argc, &argv);
   Library lib(configFsBasePath);
   ModeSwitcher::handleSwitchToAccessoryMode(lib);
-  AaCommunicator aac(lib, dumpfile, gpsLink, geoclueSocket, audioSource);
+  AaCommunicator aac(lib, dumpfile, gpsLink, geoclueSocket, audioSource,
+                     gpsCsvLog);
   aac.setDebugLog(debugLog);
   aac.setup(Udc::getUdcById(lib, 0));
   mutex error_mutex;

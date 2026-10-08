@@ -126,7 +126,8 @@ public:
   AaCommunicator(const Library &_lib, const std::string &dumpfile,
                  const std::string &gpsLink,
                  const std::string &geoclueSocket,
-                 const std::string &audioSource = "");
+                 const std::string &audioSource = "",
+                 const std::string &gpsCsvLog = "");
   void setup(const Udc &udc);
   void setDebugLog(bool enabled) { debugLog = enabled; }
   boost::signals2::signal<void(const std::exception &ex)> error;

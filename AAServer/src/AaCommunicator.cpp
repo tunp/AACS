@@ -857,11 +857,13 @@ ssize_t AaCommunicator::handleEp0Message(int fd, const void *buf,
 AaCommunicator::AaCommunicator(const Library &_lib, const std::string &dumpfile,
                                const std::string &gpsLink,
                                const std::string &geoclueSocket,
-                               const std::string &_audioSource)
+                               const std::string &_audioSource,
+                               const std::string &gpsCsvLog)
     : lib(_lib), audioSource(_audioSource) {
   initializeSslContext();
   gpsFeed.open(gpsLink);
   gpsFeed.openSocket(geoclueSocket);
+  gpsFeed.openCsvLog(gpsCsvLog);
   fill_n(channelTypeToChannelNumber, ChannelType::MaxValue, -1);
   fill_n(channelHandlers, UINT8_MAX + 1, nullptr);
   channelHandlers[0] = new DefaultChannelHandler(0);
