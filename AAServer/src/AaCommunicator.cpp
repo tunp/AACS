@@ -274,16 +274,8 @@ void AaCommunicator::handleServiceDiscoveryResponse(const void *buf,
             (format.bitsPerSample / 8) / 2;
         auto audioHandler = new AudioChannelHandler(ch.channel_id(), format,
                                                     audioSource);
-        audioHandler->sendToClient.connect(
-            [this](int clientId, uint8_t channelNumber, bool specific,
-                   std::vector<uint8_t> data) {
-              gotMessage(clientId, channelNumber, specific, data);
-            });
-        audioHandler->sendToHeadunit.connect(
-            [this](uint8_t channelNumber, uint8_t flags,
-                   std::vector<uint8_t> data) {
-              sendMessage(channelNumber, flags, data);
-            });
+        // sendToClient/sendToHeadunit are connected once by the generic block
+        // below; connecting here as well doubled every audio packet.
         channelHandlers[ch.channel_id()] = audioHandler;
       } else {
         channelHandlers[ch.channel_id()] =
