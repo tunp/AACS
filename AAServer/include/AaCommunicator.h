@@ -8,6 +8,7 @@
 #include "Message.h"
 #include "enums.h"
 #include <boost/signals2.hpp>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>

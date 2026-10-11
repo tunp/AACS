@@ -92,6 +92,19 @@ static int fatal = 0;
 
 static GMainLoop *main_loop = NULL;
 
+// Real monotonic clock in nanoseconds, used to timestamp captured frames with
+// their true capture time. The old code stamped every frame with a fixed
+// last_pts += 1/fps counter, which drifts away from wall time whenever the
+// real capture rate is not exactly cfg_fps (the compositor round-trip makes it
+// ~28-30 fps), and the headunit / shm consumer then keeps scheduling the
+// stream further and further behind (seconds of growing lag).
+static GstClockTime mono_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (GstClockTime)ts.tv_sec * GST_SECOND + (GstClockTime)ts.tv_nsec;
+}
+static GstClockTime pts_base_ns = 0;
+
 static void quit(void);
 static void request_capture(void);
 
@@ -285,9 +298,15 @@ static void push_frame(void) {
   }
   gst_buffer_unmap(buf, &map);
 
+  {
+    GstClockTime t = mono_ns();
+    if (pts_base_ns == 0)
+      pts_base_ns = t;
+    last_pts = t - pts_base_ns;
+  }
+
   GST_BUFFER_PTS(buf) = last_pts;
   GST_BUFFER_DURATION(buf) = inter_frame_dur;
-  last_pts += inter_frame_dur;
 
   g_signal_emit_by_name(appsrc, "push-buffer", buf, &ret);
   gst_buffer_unref(buf);

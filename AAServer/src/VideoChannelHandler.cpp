@@ -70,14 +70,16 @@ GstFlowReturn VideoChannelHandler::new_sample(GstElement *sink,
       // absolute value makes the headunit schedule every frame far in the
       // future, which shows up as tens of seconds of video latency. Use this
       // host's monotonic clock (microseconds) instead, keeping the outgoing
-      // value monotonic across stalls/restarts.
+      // value monotonic across stalls/restarts. (Tested 2026-10-09: epoch-ms
+      // and a millisecond timeline both made the headunit buffer *more*, so
+      // microseconds is retained.)
       int64_t pts = g_get_monotonic_time();
       if (pts > _this->lastPts)
         _this->lastPts = pts;
     }
     _this->lastEncodedAt = chrono::steady_clock::now();
 
-    if (buffer->pts == -1) {
+    if (!videoTimestamp || buffer->pts == -1) {
       pushBackInt16(msgToHeadunit, MediaMessageType::MediaIndication);
     } else {
       pushBackInt16(msgToHeadunit,
@@ -87,6 +89,15 @@ GstFlowReturn VideoChannelHandler::new_sample(GstElement *sink,
   }
   copy(map.data, map.data + map.size, back_inserter(msgToHeadunit));
   gst_buffer_unmap(buffer, &map);
+  // Hold the frame until the headunit has acked enough earlier ones. The wait
+  // blocks this streaming thread, so the upstream leaky queues shed raw frames
+  // instead of the encoder producing frames that never leave this host.
+  if (!_this->acquireSendSlot(VideoChannelHandler::ackWaitMs)) {
+    // The headunit has stalled (no acks) and this frame is not the periodic
+    // probe: drop it rather than feeding a backed-up receive path.
+    gst_sample_unref(sample);
+    return GST_FLOW_OK;
+  }
   _this->sendToHeadunit(_this->channelId,
                         EncryptionType::Encrypted | FrameType::Bulk,
                         msgToHeadunit);
@@ -105,6 +116,9 @@ GstPadProbeReturn VideoChannelHandler::dupProbe(GstPad *pad,
   // at all; dropping here keeps the encoder idle but the pipeline warm.
   if (_this->videoPaused.load())
     return GST_PAD_PROBE_DROP;
+  // Keep the encoder running at the full frame rate (see dedupRawFrames).
+  if (!dedupRawFrames)
+    return GST_PAD_PROBE_OK;
   GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
   GstMapInfo map;
   if (!gst_buffer_map(buf, &map, GST_MAP_READ))
@@ -118,9 +132,11 @@ GstPadProbeReturn VideoChannelHandler::dupProbe(GstPad *pad,
   // A static picture would otherwise never reach the encoder again, so the
   // headunit would only ever see the one cached frame (no periodic keyframes)
   // and can latch onto a stale image. Let a frame through at least every
-  // 500 ms regardless of content to keep the stream (and its key-int-max
-  // interval) advancing; repeaterLoop smooths the result back up to 30 fps.
-  if (duplicate && now - _this->lastAllowedAt < chrono::milliseconds(500))
+  // staticRefreshMs regardless of content to keep the stream (and its
+  // key-int-max interval) advancing.
+  if (duplicate &&
+      now - _this->lastAllowedAt <
+          chrono::milliseconds(staticRefreshMs))
     return GST_PAD_PROBE_DROP;
   _this->prevHash = hash;
   _this->havePrevHash = true;
@@ -139,31 +155,97 @@ void VideoChannelHandler::repeaterLoop(VideoChannelHandler *_this) {
       if (!_this->haveCachedFrame)
         continue;
       auto idle = chrono::steady_clock::now() - _this->lastEncodedAt;
-      // Only a true stall (no encoded frame for 500ms) needs a keepalive. The
-      // dedup probe already lets a frame through every 500ms, so during normal
-      // motion the encoder supplies frames and this must stay silent: sending
-      // extra frames on top of the encoder doubled the rate (~60fps) and the
-      // headunit's decoder could not keep up, which built up ~30s of latency.
-      if (idle < chrono::milliseconds(500))
+      // Only a true stall (no encoded frame for staticRefreshMs) needs a
+      // keepalive. The dedup probe already lets a frame through every
+      // staticRefreshMs, so during normal motion the encoder supplies frames
+      // and this must stay silent: sending extra frames on top of the encoder
+      // doubled the rate (~60fps) and the headunit's decoder could not keep
+      // up, which built up ~30s of latency.
+      if (idle < chrono::milliseconds(staticRefreshMs))
         continue;
-      auto nowUs = g_get_monotonic_time();
-      if (nowUs > _this->lastPts)
-        _this->lastPts = nowUs;
-      pushBackInt16(msg, MediaMessageType::MediaWithTimestampIndication);
-      pushBackInt64(msg, _this->lastPts);
+      if (videoTimestamp) {
+        auto nowUs = g_get_monotonic_time();
+        if (nowUs > _this->lastPts)
+          _this->lastPts = nowUs;
+        pushBackInt16(msg, MediaMessageType::MediaWithTimestampIndication);
+        pushBackInt64(msg, _this->lastPts);
+      } else {
+        pushBackInt16(msg, MediaMessageType::MediaIndication);
+      }
       copy(_this->lastEncodedFrame.begin(), _this->lastEncodedFrame.end(),
            back_inserter(msg));
     }
+    // Keepalives must not break pacing: if the headunit still owes us acks,
+    // skip this tick - the next encoder sample (or a later tick) will go out.
+    if (!_this->acquireSendSlot(0))
+      continue;
     _this->sendToHeadunit(_this->channelId,
                           EncryptionType::Encrypted | FrameType::Bulk, msg);
   }
+}
+
+// Reserves the right to put one more frame on the wire. waitMs == 0 polls
+// (used by the repeater keepalive, which simply skips its tick); a positive
+// wait blocks up to that long for an ack and then sends anyway, so a headunit
+// that never acks degrades to "send every ackWaitMs" instead of freezing.
+bool VideoChannelHandler::acquireSendSlot(int waitMs) {
+  unique_lock<mutex> lk(gateMutex);
+  auto ready = [this] { return framesInFlight < maxFramesInFlight; };
+  if (framesInFlight >= maxFramesInFlight) {
+    if (waitMs <= 0)
+      return false;
+    if (!gateCv.wait_for(lk, chrono::milliseconds(waitMs), ready)) {
+      // No ack within the timeout.
+      if (consecutiveTimeouts < ackStallTimeouts)
+        consecutiveTimeouts++;
+      if (consecutiveTimeouts >= ackStallTimeouts) {
+        // Stalled: throttle to one probe frame per stallProbeMs so a dead
+        // headunit cannot be flooded (which would wedge sendQueue and take
+        // the ping/control traffic down with it).
+        stalled = true;
+        if (chrono::steady_clock::now() - lastSendAt <
+            chrono::milliseconds(stallProbeMs)) {
+          return false;
+        }
+      }
+      // Clamp instead of counting this frame, so that a long ack outage cannot
+      // make the counter drift out of reach and freeze pacing once acks resume.
+      framesInFlight = maxFramesInFlight;
+      lastSendAt = chrono::steady_clock::now();
+      return true;
+    }
+    // Woken by an ack before the timeout: ack path is healthy again.
+    consecutiveTimeouts = 0;
+    stalled = false;
+  }
+  framesInFlight++;
+  lastSendAt = chrono::steady_clock::now();
+  return true;
+}
+
+void VideoChannelHandler::onMediaAck() {
+  unique_lock<mutex> lk(gateMutex);
+  if (framesInFlight > 0)
+    framesInFlight--;
+  // Acks are flowing again: leave the stalled state immediately.
+  consecutiveTimeouts = 0;
+  stalled = false;
+  gateCv.notify_all();
+}
+
+void VideoChannelHandler::resetSendGate() {
+  unique_lock<mutex> lk(gateMutex);
+  framesInFlight = 0;
+  consecutiveTimeouts = 0;
+  stalled = false;
+  lastSendAt = chrono::steady_clock::now();
+  gateCv.notify_all();
 }
 
 static bool mixerSocketExists() {
   struct stat st;
   return stat("/tmp/aacs_mixer", &st) == 0;
 }
-
 // Returns the (device, inode) identity of the mixer socket. screencast2snowmix
 // unlinks and recreates it on every restart, so a changed identity means the
 // shmsrc is now attached to a dead shared memory segment.
@@ -211,6 +293,10 @@ void VideoChannelHandler::createPipeline() {
     unique_lock<mutex> lk(streamMutex);
     this->x264enc = x264enc;
   }
+  // 2026-10-09: tried 1920x720 to match the advertised H720, but the headunit
+  // then showed the top cropped and a green (unfilled) band at the bottom, so
+  // its video surface really is 1080 tall. Keep 1920x1080 with the content
+  // letterboxed into the middle 720 rows (videobox below).
   auto h264caps = gst_caps_new_simple(
       "video/x-h264", "stream-format", G_TYPE_STRING, "byte-stream", "profile",
       G_TYPE_STRING, "baseline", "width", G_TYPE_INT, 1920, "height",
@@ -226,6 +312,7 @@ void VideoChannelHandler::createPipeline() {
       gst_element_factory_make("capsfilter", "capsfilter_pre");
   g_object_set(capsfilter_pre, "caps", rawcaps, NULL);
 
+  // Padding to reach 1080 tall from the 720-tall content (negative = pad).
   auto videobox = gst_element_factory_make("videobox", "videobox");
   g_object_set(G_OBJECT(videobox), "top", -180, "bottom", -180, NULL);
 
@@ -311,6 +398,9 @@ void VideoChannelHandler::restartPipeline(bool reconnect) {
     }
     havePrevHash = false;
   }
+  // Frames from the old pipeline will never be acked now; a stale counter
+  // would block the new pipeline for ackWaitMs per frame until it drains.
+  resetSendGate();
   cv.notify_all();
   createPipeline();
 }
@@ -391,6 +481,8 @@ VideoChannelHandler::~VideoChannelHandler() {
 void VideoChannelHandler::openChannel() {
   channelOpened = true;
   ChannelHandler::openChannel();
+  // New channel session: any in-flight counters belonged to the old one.
+  resetSendGate();
   gotSetupResponse = false;
   sendSetupRequest();
   if (!expectSetupResponse()) {
@@ -400,6 +492,9 @@ void VideoChannelHandler::openChannel() {
 }
 
 void VideoChannelHandler::disconnected(int clientId) {
+  // In-flight frames will never be acked on a dead connection; clear the
+  // counter so a reconnect cannot start out gated by a stale deficit.
+  resetSendGate();
 }
 
 void VideoChannelHandler::sendSetupRequest() {
@@ -440,6 +535,8 @@ void VideoChannelHandler::sendVideoFocusIndication() {
 }
 
 void VideoChannelHandler::setVideoFocus(bool projected) {
+  cout << "VideoChannelHandler: setVideoFocus("
+       << (projected ? "projected" : "native") << ")" << endl;
   if (projected) {
     bool wasPaused = videoPaused.exchange(false);
     {
@@ -457,9 +554,15 @@ void VideoChannelHandler::setVideoFocus(bool projected) {
       }
     }
     (void)wasPaused;
+    // Unpause may resume after a long pause in which acks stopped; start
+    // from a clean slate so the IDR resync goes out immediately.
+    resetSendGate();
     sendStartIndication();
   } else {
     videoPaused = true;
+    // Video stops but acks for earlier frames may still trickle in; resetting
+    // keeps the counter harmless and any post-pause leftover cannot linger.
+    resetSendGate();
   }
 }
 
@@ -489,12 +592,19 @@ bool VideoChannelHandler::handleMessageFromHeadunit(const Message &message) {
       uint8_t focusMode = 1;
       if (msg.size() >= 4 && msg[2] == 0x08)
         focusMode = msg[3];
+      cout << "VideoChannelHandler: VideoFocusIndication payload=";
+      for (size_t i = 0; i < msg.size(); i++)
+        printf("%02x", msg[i]);
+      cout << " focusMode=" << (int)focusMode << endl;
       setVideoFocus(focusMode == 1 || focusMode == 4);
       messageHandled = true;
     } else if (messageType == MediaMessageType::VideoFocusRequest) {
       sendVideoFocusIndication();
       messageHandled = true;
     } else if (messageType == MediaMessageType::MediaAckIndication) {
+      // The only flow control the protocol gives us: the headunit has taken a
+      // media frame off the wire, so a send slot opens up (see gateMutex).
+      onMediaAck();
       messageHandled = true;
     }
   }

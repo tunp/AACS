@@ -65,15 +65,17 @@ private:
   std::size_t chunkBytes = 0;
   std::vector<uint8_t> pending;
   int64_t lastPts = 0;
-  // While the local sink only carries silence there is nothing worth sending
-  // (the default sink here is often a dummy output), so silent chunks are
-  // dropped - but one packet still goes out every keepaliveMs so the headunit
-  // does not treat the channel as stalled.
-  std::chrono::steady_clock::time_point lastKeepalive;
-  static constexpr int keepaliveMs = 500;
-  uint64_t sentPackets = 0;
-  uint64_t mutedPackets = 0;
-  uint64_t logAtPackets = 250;
+  // The headunit drives A/V sync from the audio clock, and it opens the audio
+  // channel even when the host sink is idle. PipeWire then hands us no buffers
+  // at all (the tap is idle, not dead), which used to leave the headunit with
+  // no audio clock and made it hold video seconds to minutes behind (video-only
+  // was instant). So audio is emitted on a fixed 20 ms cadence by pacerLoop:
+  // real frames when the tap delivers them, synthesised silence otherwise. The
+  // clock then always advances in real time regardless of host activity.
+  static constexpr int chunkMs = 20;
+  std::thread pacerThread;
+  std::atomic<bool> pacerStop{true};
+  std::vector<uint8_t> silenceChunk;
 
   void sendSetupRequest();
   void sendStartIndication();
@@ -84,6 +86,7 @@ private:
   void emitAudio(const uint8_t *data, size_t size);
 
   static GstFlowReturn new_sample(GstElement *sink, AudioChannelHandler *_this);
+  static void pacerLoop(AudioChannelHandler *_this);
   static void watchdogLoop(AudioChannelHandler *_this);
   static void setupLoop(AudioChannelHandler *_this);
   static void error_cb(GstBus *bus, GstMessage *msg,

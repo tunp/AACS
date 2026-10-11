@@ -27,7 +27,7 @@ AudioChannelHandler::AudioChannelHandler(uint8_t channelId,
   chunkBytes = static_cast<size_t>(format.sampleRate / 50) * bytesPerFrame;
   chunkBytes = max<size_t>(chunkBytes, 1);
   pending.reserve(chunkBytes + 8192);
-  lastKeepalive = chrono::steady_clock::now() - chrono::milliseconds(keepaliveMs);
+  silenceChunk.assign(chunkBytes, 0);
   cout << "AudioChannelHandler: " << (int)channelId << " "
        << format.sampleRate << "Hz " << format.bitsPerSample << "bit "
        << format.channelCount << "ch, " << chunkBytes << " bytes per packet, "
@@ -35,6 +35,8 @@ AudioChannelHandler::AudioChannelHandler(uint8_t channelId,
   createPipeline();
   watchdogStop = false;
   watchdogThread = thread(watchdogLoop, this);
+  pacerStop = false;
+  pacerThread = thread(pacerLoop, this);
   setupStop = false;
   setupThread = thread(setupLoop, this);
 }
@@ -42,8 +44,11 @@ AudioChannelHandler::AudioChannelHandler(uint8_t channelId,
 AudioChannelHandler::~AudioChannelHandler() {
   watchdogStop = true;
   setupStop = true;
+  pacerStop = true;
   if (watchdogThread.joinable())
     watchdogThread.join();
+  if (pacerThread.joinable())
+    pacerThread.join();
   if (setupThread.joinable())
     setupThread.join();
   if (pipeline) {
@@ -235,36 +240,55 @@ GstFlowReturn AudioChannelHandler::new_sample(GstElement *sink,
   _this->stallStreak = 0;
   GstMapInfo map;
   if (gst_buffer_map(buffer, &map, GST_MAP_READ)) {
-    if (_this->streaming.load())
-      _this->emitAudio(map.data, map.size);
+    _this->emitAudio(map.data, map.size);
     gst_buffer_unmap(buffer, &map);
   }
   gst_sample_unref(sample);
   return GST_FLOW_OK;
 }
 
+// Copies the tap's audio into the re-chunk buffer. The pacer, not this path,
+// decides when a chunk actually leaves for the headunit, so a burst of tap
+// buffers cannot arrive as a burst on the channel.
 void AudioChannelHandler::emitAudio(const uint8_t *data, size_t size) {
   if (size == 0)
     return;
-  vector<vector<uint8_t>> chunks;
-  {
-    lock_guard<mutex> lk(pendingMutex);
-    pending.insert(pending.end(), data, data + size);
-    vector<uint8_t> chunk;
+  lock_guard<mutex> lk(pendingMutex);
+  pending.insert(pending.end(), data, data + size);
+  // Keep at most ~100 ms of backlog; anything older is already late.
+  const size_t maxPending = chunkBytes * 5;
+  if (pending.size() > maxPending)
+    pending.erase(pending.begin(), pending.end() - maxPending);
+}
+
+void AudioChannelHandler::pacerLoop(AudioChannelHandler *_this) {
+  const auto interval = chrono::milliseconds(chunkMs);
+  auto next = chrono::steady_clock::now() + interval;
+  vector<uint8_t> chunk;
+  while (!_this->pacerStop.load()) {
     auto now = chrono::steady_clock::now();
-    while (pending.size() >= chunkBytes) {
-      chunk.assign(pending.begin(), pending.begin() + chunkBytes);
-      pending.erase(pending.begin(), pending.begin() + chunkBytes);
-      if (all_of(chunk.begin(), chunk.end(), [](uint8_t b) { return b == 0; }) &&
-          now - lastKeepalive < chrono::milliseconds(keepaliveMs)) {
-        mutedPackets++;
-        continue;
-      }
-      lastKeepalive = now;
-      chunks.push_back(chunk);
+    if (now < next) {
+      this_thread::sleep_for(chrono::milliseconds(2));
+      continue;
     }
-  }
-  for (auto &chunk : chunks) {
+    next += interval;
+    // If we fell behind (scheduling hiccup, suspend), skip the backlog and
+    // resync to wall clock rather than emitting a catch-up burst.
+    if (next < now)
+      next = now + interval;
+    if (!_this->streaming.load())
+      continue;
+    {
+      lock_guard<mutex> lk(_this->pendingMutex);
+      if (_this->pending.size() >= _this->chunkBytes) {
+        chunk.assign(_this->pending.begin(),
+                     _this->pending.begin() + _this->chunkBytes);
+        _this->pending.erase(_this->pending.begin(),
+                             _this->pending.begin() + _this->chunkBytes);
+      } else {
+        chunk = _this->silenceChunk;
+      }
+    }
     vector<uint8_t> msg;
     pushBackInt16(msg, MediaMessageType::MediaWithTimestampIndication);
     // As on the video channel the source clock is unusable (PipeWire's PTS is
@@ -272,17 +296,12 @@ void AudioChannelHandler::emitAudio(const uint8_t *data, size_t size) {
     // headunit then schedules the audio far in the future), so send our own
     // monotonic clock while keeping the value monotonic across stalls.
     auto pts = g_get_monotonic_time();
-    if (pts > lastPts)
-      lastPts = pts;
-    pushBackInt64(msg, lastPts);
+    if (pts > _this->lastPts)
+      _this->lastPts = pts;
+    pushBackInt64(msg, _this->lastPts);
     copy(chunk.begin(), chunk.end(), back_inserter(msg));
-    sendToHeadunit(channelId, EncryptionType::Encrypted | FrameType::Bulk, msg);
-  }
-  sentPackets += chunks.size();
-  if (sentPackets >= logAtPackets) {
-    logAtPackets = sentPackets + 250;
-    cout << "AudioChannelHandler: sent " << sentPackets << " packets ("
-         << mutedPackets << " silent)" << endl;
+    _this->sendToHeadunit(_this->channelId,
+                          EncryptionType::Encrypted | FrameType::Bulk, msg);
   }
 }
 
