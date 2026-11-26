@@ -1,0 +1,13 @@
+[Unit]
+Description=Android Auto headunit (AAServer + screencast + GetEvents)
+After=pipewire.service
+Wants=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=/home/example_user/AACS/scripts/aas-daemon.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
